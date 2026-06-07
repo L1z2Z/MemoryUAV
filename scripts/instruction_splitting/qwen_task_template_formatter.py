@@ -245,7 +245,7 @@ def _validate_same_structure(template: JsonType, candidate: JsonType) -> Tuple[b
     return _walk(template, candidate, "")
 
 
-_CONTENT_UNIT_KEYS = ("id", "position", "environment", "action")
+_CONTENT_UNIT_KEYS = ("id", "corresponding_id", "text", "position", "environment", "action")
 
 
 def _is_content_unit_template(template: JsonType) -> bool:
@@ -504,7 +504,20 @@ def _call_and_parse_json(cfg: QwenConfig, template: JsonType, raw_instruction: s
         }
     ]
     content2 = _qwen_chat_completion(cfg, retry_messages)
-    parsed2 = json.loads(content2)
+    print("=" * 80)
+    print(repr(content2))
+    print("=" * 80)
+    try:
+        parsed2 = json.loads(content2)
+    except json.JSONDecodeError:
+        stripped = content2.strip()
+
+    if stripped.startswith("```"):
+        stripped = stripped.strip("`")
+        stripped = stripped.lstrip().removeprefix("json").lstrip()
+
+    parsed2 = json.loads(stripped)
+    
     if _is_content_unit_template(template):
         if isinstance(parsed2, dict):
             parsed2 = [parsed2]
