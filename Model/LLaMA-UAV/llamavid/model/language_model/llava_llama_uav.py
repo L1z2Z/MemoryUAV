@@ -22,45 +22,56 @@ import torch.nn.functional as F
 from transformers import AutoConfig, AutoModelForCausalLM, LlamaConfig
 
 from llamavid.model.llamavid_arch import LLaMAVIDMetaModel, LLaMAVIDMetaForCausalLM
-from llamavid.model.language_model.llama_uav import LlamaUAVModel, LlamaUAVForCausalLM, CausalLMOutputWithPastUAV, CausalLMOutputWithPastUAVMulLoss
+from llamavid.model.language_model.llama_uav import (
+    LlamaUAVModel,
+    LlamaUAVForCausalLM,
+    CausalLMOutputWithPastUAV,
+    CausalLMOutputWithPastUAVMulLoss,
+)
 
 from llamavid.constants import WAYPOINT_LABEL_TOKEN
 
-from llamavid.model.memory.memory_module import MemoryModule
+# from llamavid.model.memory.memory_module import MemoryModule
+from llamavid.model.memory.memory_small import MemorySmall
 import pdb
+
 
 class LlavaConfig(LlamaConfig):
     model_type = "llava"
+
 
 class LlavaAttLlamaModel(LLaMAVIDMetaModel, LlamaUAVModel):
     config_class = LlavaConfig
 
     def __init__(self, config: LlamaConfig):
         super(LlavaAttLlamaModel, self).__init__(config)
- 
-        
+
+
 class CosineDirectionLoss(nn.Module):
     def __init__(self):
         super(CosineDirectionLoss, self).__init__()
-    
+
     def forward(self, vec1, vec2):
         cosine_sim = F.cosine_similarity(vec1, vec2, dim=-1)
         loss = 1 - cosine_sim
         return loss.mean()
-    
+
 
 class LlavaLlamaAttForCausalLM(LlamaUAVForCausalLM, LLaMAVIDMetaForCausalLM):
     config_class = LlavaConfig
+
     def __init__(self, config, **model_args):
-        self.batch_size = model_args.pop('batch_size', None)
-        assert self.batch_size is not None, "batch_size must be provided in model_args when initializing LlavaLlamaAttForCausalLM"
+        self.batch_size = model_args.pop("batch_size", None)
+        assert (
+            self.batch_size is not None
+        ), "batch_size must be provided in model_args when initializing LlavaLlamaAttForCausalLM"
         super(LlamaUAVForCausalLM, self).__init__(config)
         self.model = LlavaAttLlamaModel(config)
-        self.use_angle_and_norm_loss = model_args.get('use_angle_and_norm_loss', True)
+        self.use_angle_and_norm_loss = model_args.get("use_angle_and_norm_loss", True)
         # self.
         # TODO: set LLaMAVIDMetaForCausalLM config
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
-        
+
         self.waypoint_emb = nn.Embedding(1, config.hidden_size)
         self.waypoints_fc = nn.Sequential(
             nn.Linear(config.hidden_size, config.hidden_size // 2),
@@ -68,35 +79,39 @@ class LlavaLlamaAttForCausalLM(LlamaUAVForCausalLM, LLaMAVIDMetaForCausalLM):
             nn.Linear(config.hidden_size // 2, 64),
         )
         self.waypoints_output = nn.Linear(64, 4)
-        
+
         self.history_preprocessor = nn.Sequential(
             nn.Linear(3, 4096 // 2),
             nn.ReLU(),
             nn.Linear(4096 // 2, 4096),
         )
-        
+
         self.waypoints_loss_func = torch.nn.L1Loss()
         self.angle_loss_func = CosineDirectionLoss()
         self.waypoint_loss_scale = 1.0
         self.special_token_dict = None
-        self.memory_module = MemoryModule(batch_size=self.batch_size)
+        self.memory_module = MemorySmall(
+            memory_type="waypoint_feat",
+            mode="every_frame",
+            batch_size=self.batch_size,
+        )
+        # self.memory_module = MemoryModule(batch_size=self.batch_size)
 
         # Initialize weights and apply final processing
         self.post_init()
-    
+
     def get_special_token_id(self, special_token_dict):
         self.special_token_dict = special_token_dict
-        
+
     def get_model(self):
         return self.model
-    
+
     def forward_waypoint(self, hidden_states):
-        bs, hidden_size = hidden_states.size()
-        waypoints_feature = self.waypoints_fc(hidden_states.reshape(-1, hidden_size))
-        
+        waypoints_feature = self.waypoints_fc(hidden_states)
+
         predicted_waypoints = self.waypoints_output(waypoints_feature)
         return predicted_waypoints
-    
+
     @torch.no_grad()
     def encode_instruction_units(self, instructions_units):
         """
@@ -150,26 +165,31 @@ class LlavaLlamaAttForCausalLM(LlamaUAVForCausalLM, LLaMAVIDMetaForCausalLM):
         self,
         input_ids: torch.LongTensor = None,
         attention_mask: Optional[torch.Tensor] = None,
-        past_key_values: Optional[List[torch.FloatTensor]] = None, # no
+        past_key_values: Optional[List[torch.FloatTensor]] = None,  # no
         inputs_embeds: Optional[torch.FloatTensor] = None,
         labels: Optional[torch.LongTensor] = None,
-        use_cache: Optional[bool] = None, # False
-        output_attentions: Optional[bool] = None, # no
-        output_hidden_states: Optional[bool] = None, # no
+        use_cache: Optional[bool] = None,  # False
+        output_attentions: Optional[bool] = None,  # no
+        output_hidden_states: Optional[bool] = None,  # no
         images: Optional[torch.FloatTensor] = None,
         prompts: Optional[List[str]] = None,
-        waypoints: Optional[torch.FloatTensor] = None, # no
+        waypoints: Optional[torch.FloatTensor] = None,  # no
         orientations: Optional[torch.FloatTensor] = None,
         historys: Optional[torch.FloatTensor] = None,
-        return_dict: Optional[bool] = None, # no
-        return_waypoints: Optional[bool] = False, # True
+        return_dict: Optional[bool] = None,  # no
+        return_waypoints: Optional[bool] = False,  # True
         instructions_units: Optional[List[dict]] = None,
-        reset_memory: bool = False
+        slot_ids: Optional[torch.Tensor] = None,  # batch 行 → bank 槽位映射
+        slot_starts: Optional[torch.Tensor] = None,  # 本步哪些行是新 episode 的第 1 帧
     ) -> Union[Tuple, CausalLMOutputWithPastUAV]:
         # import pdb; pdb.set_trace()
-        output_attentions = output_attentions if output_attentions is not None else self.config.output_attentions
+        output_attentions = (
+            output_attentions if output_attentions is not None else self.config.output_attentions
+        )
         output_hidden_states = (
-            output_hidden_states if output_hidden_states is not None else self.config.output_hidden_states
+            output_hidden_states
+            if output_hidden_states is not None
+            else self.config.output_hidden_states
         )
         return_dict = return_dict if return_dict is not None else self.config.use_return_dict
 
@@ -185,25 +205,36 @@ class LlavaLlamaAttForCausalLM(LlamaUAVForCausalLM, LLaMAVIDMetaForCausalLM):
                 attention_mask = attention_mask.to(device=self.device)
             if labels.device != self.device:
                 labels = labels.to(device=self.device)
-                
+
         # import ipdb; ipdb.set_trace()
         if type(images) is not list:
             images = images.to(dtype=self.dtype)
         else:
             images = [image.to(dtype=self.dtype) for image in images]
-        
+
         history_embeds = []
-        
+
         for idx in range(len(historys)):
             history = historys[idx]
-            info = history.view(-1, 3)
+            info = history.view(-1, 3).to(self.history_preprocessor[0].weight.dtype)
             history_embed = self.history_preprocessor(info)
             history_embeds.append(history_embed)
-            
-        input_ids, attention_mask, past_key_values, inputs_embeds, labels = self.prepare_inputs_labels_for_multimodal(input_ids, attention_mask, past_key_values, labels, images, prompts=prompts, historys=history_embeds, special_token_dict=self.special_token_dict)
+
+        input_ids, attention_mask, past_key_values, inputs_embeds, labels = (
+            self.prepare_inputs_labels_for_multimodal(
+                input_ids,
+                attention_mask,
+                past_key_values,
+                labels,
+                images,
+                prompts=prompts,
+                historys=history_embeds,
+                special_token_dict=self.special_token_dict,
+            )
+        )
         inputs_embeds = inputs_embeds.to(dtype=self.waypoint_emb.weight.dtype)
         inputs_embeds[labels == WAYPOINT_LABEL_TOKEN] = self.waypoint_emb.weight
-        
+
         outputs = self.model(
             input_ids=input_ids,
             attention_mask=attention_mask,
@@ -212,28 +243,49 @@ class LlavaLlamaAttForCausalLM(LlamaUAVForCausalLM, LLaMAVIDMetaForCausalLM):
             use_cache=use_cache,
             output_attentions=output_attentions,
             output_hidden_states=output_hidden_states,
-            return_dict=return_dict
+            return_dict=return_dict,
         )
-        hidden_states = outputs[0]
+        # import pdb
+        # pdb.set_trace()
+        hidden_states = outputs[0]  # [2, 299, 4096] [B, N, D]
+        if slot_ids is not None:
+            """----------- memory (统一路径：流式训练与 eval 共用) ---------"""
+            raw_wp = hidden_states[labels == WAYPOINT_LABEL_TOKEN]  # [B, D]
+            if slot_starts is not None:
+                new_slots = slot_ids[slot_starts].tolist()  # 本步新 ep 顶入的槽位
+                if new_slots:
+                    self.memory_module.reset_memory(new_slots)  # 只清这些槽
+            fused_wp = self.memory_module.integrate_memory(raw_wp)
+            predicted_waypoints = self.forward_waypoint(fused_wp)
+            self.memory_module.store_memory(raw_wp)
+            """----------------------------------------------------------------"""
+        else:
+            """----------- original module（无记忆，旧行为） ---------"""
+            waypoints_feat = hidden_states[labels == WAYPOINT_LABEL_TOKEN]  # [2, 4096] [B, D]
+            predicted_waypoints = self.forward_waypoint(waypoints_feat)
+            """----------------------------------------------------------"""
 
-        """----------- original module ---------"""
-        waypoints_feat = hidden_states[labels == WAYPOINT_LABEL_TOKEN]
-        predicted_waypoints = self.forward_waypoint(waypoints_feat)
-        """----------- original module ---------"""
-        
+        """----------- memory small ---------"""
+        # raw_wp = hidden_states[labels == WAYPOINT_LABEL_TOKEN]  # [B, D]
+        # self.memory_small.reset_memory(slot_ids)
+        # fused_wp = self.memory_small.integrate_memory(raw_wp)  # [B, D]
+        # predicted_waypoints = self.forward_waypoint(fused_wp)
+        # self.memory_small.store_memory(raw_wp)
+        """----------- memory small ---------"""
+
         """--------- memory test ---------"""
-        B = hidden_states.shape[0]
-        D = hidden_states.shape[-1]
+        # B = hidden_states.shape[0]
+        # D = hidden_states.shape[-1]
 
-        self.memory_module.debug_print()
-        if reset_memory:
-            pdb.set_trace()
-            self.memory_module.reset_memory(self.encode_instruction_units(instructions_units))
+        # self.memory_module.debug_print()
+        # if reset_memory:
+        #     pdb.set_trace()
+        #     self.memory_module.reset_memory(self.encode_instruction_units(instructions_units))
 
-        self.memory_module.debug_retrieve()
+        # self.memory_module.debug_retrieve()
 
-        if instructions_units is not None:
-            self.memory_module.store_memory(waypoints_feat.view(B, -1, D))
+        # if instructions_units is not None:
+        #     self.memory_module.store_memory(waypoints_feat.view(B, -1, D))
         """--------- memory test ---------"""
 
         """----------- memory module ---------"""
@@ -262,28 +314,35 @@ class LlavaLlamaAttForCausalLM(LlamaUAVForCausalLM, LLaMAVIDMetaForCausalLM):
         # if instructions_units is not None:
         #     self.memory_module.store_memory(raw_waypoints_feat)
         """----------- memory module ---------"""
-        
+
         if waypoints is None and return_waypoints:
             return predicted_waypoints
-        
+
         loss = None
-        
+
         assert len(torch.where(labels == WAYPOINT_LABEL_TOKEN)[0]) == waypoints.shape[0]
         if waypoints is not None:
+            predicted_waypoints = predicted_waypoints.float()
             if self.use_angle_and_norm_loss:
-                waypoint_loss = self.waypoint_loss_scale * self.waypoints_loss_func(predicted_waypoints[:, 3], waypoints[:, 3])
-                angle_loss = self.waypoint_loss_scale * self.angle_loss_func(predicted_waypoints[:, :3], waypoints[:, :3])
+                waypoint_loss = self.waypoint_loss_scale * self.waypoints_loss_func(
+                    predicted_waypoints[:, 3], waypoints[:, 3]
+                )
+                angle_loss = self.waypoint_loss_scale * self.angle_loss_func(
+                    predicted_waypoints[:, :3], waypoints[:, :3]
+                )
                 loss = waypoint_loss + angle_loss
             else:
-                loss = self.waypoint_loss_scale * self.waypoints_loss_func(predicted_waypoints, waypoints) 
-        
+                loss = self.waypoint_loss_scale * self.waypoints_loss_func(
+                    predicted_waypoints, waypoints
+                )
+
         if return_waypoints:
             return loss, predicted_waypoints
-        
+
         if not return_dict:
             output = (waypoints_feat,) + outputs[1:]
             return (loss,) + output if loss is not None else output
-        
+
         return CausalLMOutputWithPastUAVMulLoss(
             loss=loss,
         )
@@ -309,6 +368,7 @@ class LlavaLlamaAttForCausalLM(LlamaUAVForCausalLM, LLaMAVIDMetaForCausalLM):
             }
         )
         return model_inputs
+
 
 AutoConfig.register("llava", LlavaConfig)
 AutoModelForCausalLM.register(LlavaConfig, LlavaLlamaAttForCausalLM)

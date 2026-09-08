@@ -1,4 +1,5 @@
 from llamavid.train.llama_flash_attn_monkey_patch import replace_llama_attn_with_flash_attn
+
 replace_llama_attn_with_flash_attn()
 # Adopted from https://github.com/lm-sys/FastChat. Below is the original copyright:
 # Adopted from tatsu-lab@stanford_alpaca. Below is the original copyright:
@@ -29,12 +30,24 @@ from typing import Dict, Optional, Sequence, List
 import pickle
 import math
 import time
+from collections import deque
 
 import torch
 
 import transformers
 
-from llamavid.constants import IGNORE_INDEX, DEFAULT_IMAGE_TOKEN, DEFAULT_IM_START_TOKEN, DEFAULT_IM_END_TOKEN, WAYPOINT_INPUT_TOKEN, WAYPOINT_LABEL_TOKEN, DEFAULT_WP_TOKEN, DEFAULT_HISTORY_TOKEN, WP_TOKEN_INDEX, HIS_TOKEN_INDEX
+from llamavid.constants import (
+    IGNORE_INDEX,
+    DEFAULT_IMAGE_TOKEN,
+    DEFAULT_IM_START_TOKEN,
+    DEFAULT_IM_END_TOKEN,
+    WAYPOINT_INPUT_TOKEN,
+    WAYPOINT_LABEL_TOKEN,
+    DEFAULT_WP_TOKEN,
+    DEFAULT_HISTORY_TOKEN,
+    WP_TOKEN_INDEX,
+    HIS_TOKEN_INDEX,
+)
 from torch.utils.data import Dataset
 from llamavid.train.llava_trainer import LLaVATrainer
 
@@ -46,13 +59,13 @@ from PIL import Image
 import numpy as np
 from decord import VideoReader, cpu
 
-
 local_rank = None
 
 
 def rank0_print(*args):
     if local_rank == 0:
         print(*args)
+
 
 def rotation_matrix_from_vector(x, y):
     v_x = np.array([x, y, 0])
@@ -63,8 +76,10 @@ def rotation_matrix_from_vector(x, y):
     rotation_matrix = np.column_stack((v_x, v_y, v_z))
     return rotation_matrix
 
+
 def transform_point(point, rotation_matrix):
     return np.dot(point, rotation_matrix)
+
 
 def waypoint2angle(waypoints):
     angle_and_norm = []
@@ -74,6 +89,7 @@ def waypoint2angle(waypoints):
         angle_and_norm.append([angle[0], angle[1], angle[2], norm])
     return np.array(angle_and_norm)
 
+
 @dataclass
 class ModelArguments:
     model_name_or_path: Optional[str] = field(default="facebook/opt-125m")
@@ -81,11 +97,12 @@ class ModelArguments:
     freeze_backbone: bool = field(default=False)
     tune_mm_mlp_adapter: bool = field(default=False)
     tune_waypoint_predictor: bool = field(default=True)
+    tune_memory_module: bool = field(default=False)
     vision_tower: Optional[str] = field(default=None)
     image_processor: Optional[str] = field(default=None)
-    mm_vision_select_layer: Optional[int] = field(default=-1)   # default to the last layer
+    mm_vision_select_layer: Optional[int] = field(default=-1)  # default to the last layer
     pretrain_mm_mlp_adapter: Optional[str] = field(default=None)
-    mm_projector_type: Optional[str] = field(default='linear')
+    mm_projector_type: Optional[str] = field(default="linear")
     mm_use_im_start_end: bool = field(default=False)
     mm_use_im_patch_token: bool = field(default=True)
     mm_vision_select_feature: Optional[str] = field(default="patch")
@@ -98,20 +115,19 @@ class ModelArguments:
 
 @dataclass
 class DataArguments:
-    data_path: str = field(default=None,
-                           metadata={"help": "Path to the training data json."})
-    dataset_path: str = field(default=None,
-                           metadata={"help": "Path to the raw data."})
+    data_path: str = field(default=None, metadata={"help": "Path to the training data json."})
+    dataset_path: str = field(default=None, metadata={"help": "Path to the raw data."})
     lazy_preprocess: bool = False
     is_multimodal: bool = False
     image_folder: Optional[str] = field(default=None)
     video_folder: Optional[str] = field(default=None)
     video_fps: Optional[int] = field(default=1)
     video_token: Optional[int] = field(default=2)
-    image_aspect_ratio: str = 'square'
+    image_aspect_ratio: str = "square"
     image_grid_pinpoints: Optional[str] = field(default=None)
     input_prompt: Optional[str] = field(default=None)
     refine_prompt: Optional[bool] = field(default=True)
+
 
 @dataclass
 class TrainingArguments(transformers.TrainingArguments):
@@ -123,22 +139,18 @@ class TrainingArguments(transformers.TrainingArguments):
     model_max_length: int = field(
         default=512,
         metadata={
-            "help":
-            "Maximum sequence length. Sequences will be right padded (and possibly truncated)."
+            "help": "Maximum sequence length. Sequences will be right padded (and possibly truncated)."
         },
     )
     double_quant: bool = field(
         default=True,
-        metadata={"help": "Compress the quantization statistics through double quantization."}
+        metadata={"help": "Compress the quantization statistics through double quantization."},
     )
     quant_type: str = field(
         default="nf4",
-        metadata={"help": "Quantization data type to use. Should be one of `fp4` or `nf4`."}
+        metadata={"help": "Quantization data type to use. Should be one of `fp4` or `nf4`."},
     )
-    bits: int = field(
-        default=16,
-        metadata={"help": "How many bits to use."}
-    )
+    bits: int = field(default=16, metadata={"help": "How many bits to use."})
     lora_enable: bool = False
     lora_r: int = 64
     lora_alpha: int = 16
@@ -146,16 +158,26 @@ class TrainingArguments(transformers.TrainingArguments):
     lora_weight_path: str = ""
     lora_bias: str = "none"
     group_by_modality_length: bool = field(default=False)
+    group_by_episode: bool = field(
+        default=False,
+        metadata={
+            "help": "Stream episodes through fixed slots: one dataset item = one step of "
+            "num_slots(=per_device_train_batch_size) consecutive frames, episode-level shuffle."
+        },
+    )
     lr_multi: Optional[str] = field(default=None)
 
 
 def maybe_zero_3(param, ignore_status=False, name=None):
     from deepspeed import zero
     from deepspeed.runtime.zero.partition_parameters import ZeroParamStatus
+
     if hasattr(param, "ds_id"):
         if param.ds_status == ZeroParamStatus.NOT_AVAILABLE:
             if not ignore_status:
-                logging.warning(f"{name}: param.ds_status != ZeroParamStatus.NOT_AVAILABLE: {param.ds_status}")
+                logging.warning(
+                    f"{name}: param.ds_status != ZeroParamStatus.NOT_AVAILABLE: {param.ds_status}"
+                )
         with zero.GatheredParameters([param]):
             param = param.data.detach().cpu().clone()
     else:
@@ -198,53 +220,82 @@ def get_peft_state_non_lora_maybe_zero_3(named_params, require_grad_only=True):
 
 
 def get_mm_adapter_state_maybe_zero_3(named_params, keys_to_match):
-    to_return = {k: t for k, t in named_params if any(key_match in k for key_match in keys_to_match)}
+    to_return = {
+        k: t for k, t in named_params if any(key_match in k for key_match in keys_to_match)
+    }
     to_return = {k: maybe_zero_3(v, ignore_status=True).cpu() for k, v in to_return.items()}
     return to_return
+
 
 def find_all_linear_names(model):
     cls = torch.nn.Linear
     lora_module_names = set()
     # multimodal_keywords = ['mm_projector', 'vision_tower', 'vision_resampler', 'vlm_att']
-    multimodal_keywords = ['mm_projector', 'vision_tower', 'vision_resampler', 'vlm_att', 'waypoint_emb', 'waypoints_fc', 'waypoints_predictor',
-                         'waypoints_output', 'history_predictor', 'history_preprocessor', 'is_help_predictor'] # end_predictor
-    
+    multimodal_keywords = [
+        "mm_projector",
+        "vision_tower",
+        "vision_resampler",
+        "vlm_att",
+        "waypoint_emb",
+        "waypoints_fc",
+        "waypoints_predictor",
+        "waypoints_output",
+        "history_predictor",
+        "history_preprocessor",
+        "is_help_predictor",
+    ]  # end_predictor
+
     for name, module in model.named_modules():
         if any(mm_keyword in name for mm_keyword in multimodal_keywords):
             continue
         if isinstance(module, cls):
-            names = name.split('.')
+            names = name.split(".")
             lora_module_names.add(names[0] if len(names) == 1 else names[-1])
 
-    if 'lm_head' in lora_module_names: # needed for 16-bit
-        lora_module_names.remove('lm_head')
+    if "lm_head" in lora_module_names:  # needed for 16-bit
+        lora_module_names.remove("lm_head")
     return list(lora_module_names)
 
 
-def safe_save_model_for_hf_trainer(trainer: transformers.Trainer,
-                                   output_dir: str):
+def safe_save_model_for_hf_trainer(trainer: transformers.Trainer, output_dir: str):
     """Collects the state dict and dump to disk."""
 
     if getattr(trainer.args, "tune_mm_mlp_adapter", False):
         # Only save Adapter
         # keys_to_match = ['mm_projector']
-        keys_to_match = ['mm_projector', 'vision_resampler', 'vlm_att', 'waypoint_emb', 'waypoints_fc', 'waypoints_predictor',
-                         'waypoints_output', 'history_predictor', 'history_preprocessor', 'is_help_predictor', 'embed_tokens'] # 'end_predictor',
+        keys_to_match = [
+            "mm_projector",
+            "vision_resampler",
+            "vlm_att",
+            "waypoint_emb",
+            "waypoints_fc",
+            "waypoints_predictor",
+            "waypoints_output",
+            "history_predictor",
+            "history_preprocessor",
+            "is_help_predictor",
+            "embed_tokens",
+            "memory_module",
+        ]  # 'end_predictor',
         if getattr(trainer.args, "use_im_start_end", False):
-            keys_to_match.extend(['embed_tokens', 'embed_in'])
+            keys_to_match.extend(["embed_tokens", "embed_in"])
 
-        weight_to_save = get_mm_adapter_state_maybe_zero_3(trainer.model.named_parameters(), keys_to_match)
+        weight_to_save = get_mm_adapter_state_maybe_zero_3(
+            trainer.model.named_parameters(), keys_to_match
+        )
         trainer.model.config.save_pretrained(output_dir)
 
-        current_folder = output_dir.split('/')[-1]
+        current_folder = output_dir.split("/")[-1]
         parent_folder = os.path.dirname(output_dir)
         if trainer.args.local_rank == 0 or trainer.args.local_rank == -1:
-            if current_folder.startswith('checkpoint-'):
+            if current_folder.startswith("checkpoint-"):
                 mm_projector_folder = os.path.join(parent_folder, "mm_projector")
                 os.makedirs(mm_projector_folder, exist_ok=True)
-                torch.save(weight_to_save, os.path.join(mm_projector_folder, f'{current_folder}.bin'))
+                torch.save(
+                    weight_to_save, os.path.join(mm_projector_folder, f"{current_folder}.bin")
+                )
             else:
-                torch.save(weight_to_save, os.path.join(output_dir, f'mm_projector.bin'))
+                torch.save(weight_to_save, os.path.join(output_dir, f"mm_projector.bin"))
         return
 
     if trainer.deepspeed:
@@ -254,10 +305,7 @@ def safe_save_model_for_hf_trainer(trainer: transformers.Trainer,
 
     state_dict = trainer.model.state_dict()
     if trainer.args.should_save:
-        cpu_state_dict = {
-            key: value.cpu()
-            for key, value in state_dict.items()
-        }
+        cpu_state_dict = {key: value.cpu() for key, value in state_dict.items()}
         del state_dict
         trainer._save(output_dir, state_dict=cpu_state_dict)  # noqa
 
@@ -278,14 +326,13 @@ def smart_tokenizer_and_embedding_resize(
         input_embeddings = model.get_input_embeddings().weight.data
         output_embeddings = model.get_output_embeddings().weight.data
 
-        input_embeddings_avg = input_embeddings[:-num_new_tokens].mean(
-            dim=0, keepdim=True)
-        output_embeddings_avg = output_embeddings[:-num_new_tokens].mean(
-            dim=0, keepdim=True)
+        input_embeddings_avg = input_embeddings[:-num_new_tokens].mean(dim=0, keepdim=True)
+        output_embeddings_avg = output_embeddings[:-num_new_tokens].mean(dim=0, keepdim=True)
 
         input_embeddings[-num_new_tokens:] = input_embeddings_avg
         output_embeddings[-num_new_tokens:] = output_embeddings_avg
-        
+
+
 def smarter_tokenizer_and_embedding_resize(
     special_tokens_list: List,
     tokenizer: transformers.PreTrainedTokenizer,
@@ -302,17 +349,14 @@ def smarter_tokenizer_and_embedding_resize(
         input_embeddings = model.get_input_embeddings().weight.data
         output_embeddings = model.get_output_embeddings().weight.data
 
-        input_embeddings_avg = input_embeddings[:-num_new_tokens].mean(
-            dim=0, keepdim=True)
-        output_embeddings_avg = output_embeddings[:-num_new_tokens].mean(
-            dim=0, keepdim=True)
+        input_embeddings_avg = input_embeddings[:-num_new_tokens].mean(dim=0, keepdim=True)
+        output_embeddings_avg = output_embeddings[:-num_new_tokens].mean(dim=0, keepdim=True)
 
         input_embeddings[-num_new_tokens:] = input_embeddings_avg
         output_embeddings[-num_new_tokens:] = output_embeddings_avg
 
 
-def _tokenize_fn(strings: Sequence[str],
-                 tokenizer: transformers.PreTrainedTokenizer) -> Dict:
+def _tokenize_fn(strings: Sequence[str], tokenizer: transformers.PreTrainedTokenizer) -> Dict:
     """Tokenize a list of strings."""
     tokenized_list = [
         tokenizer(
@@ -321,14 +365,12 @@ def _tokenize_fn(strings: Sequence[str],
             padding="longest",
             max_length=tokenizer.model_max_length,
             truncation=True,
-        ) for text in strings
+        )
+        for text in strings
     ]
-    input_ids = labels = [
-        tokenized.input_ids[0] for tokenized in tokenized_list
-    ]
+    input_ids = labels = [tokenized.input_ids[0] for tokenized in tokenized_list]
     input_ids_lens = labels_lens = [
-        tokenized.input_ids.ne(tokenizer.pad_token_id).sum().item()
-        for tokenized in tokenized_list
+        tokenized.input_ids.ne(tokenizer.pad_token_id).sum().item() for tokenized in tokenized_list
     ]
     return dict(
         input_ids=input_ids,
@@ -345,7 +387,7 @@ def _mask_targets(target, tokenized_lens, speakers):
     target[:cur_idx] = IGNORE_INDEX
     for tokenized_len, speaker in zip(tokenized_lens, speakers):
         if speaker == "human":
-            target[cur_idx+2:cur_idx + tokenized_len] = IGNORE_INDEX
+            target[cur_idx + 2 : cur_idx + tokenized_len] = IGNORE_INDEX
         cur_idx += tokenized_len
 
 
@@ -361,9 +403,8 @@ def _add_speaker_and_signal(header, source, get_conversation=True):
         elif from_str.lower() == "gpt":
             from_str = conversation_lib.default_conversation.roles[1]
         else:
-            from_str = 'unknown'
-        sentence["value"] = (BEGIN_SIGNAL + from_str + ": " +
-                             sentence["value"] + END_SIGNAL)
+            from_str = "unknown"
+        sentence["value"] = BEGIN_SIGNAL + from_str + ": " + sentence["value"] + END_SIGNAL
         if get_conversation:
             conversation += sentence["value"]
     conversation += BEGIN_SIGNAL
@@ -371,14 +412,10 @@ def _add_speaker_and_signal(header, source, get_conversation=True):
 
 
 def preprocess_multimodal(
-    sources: Sequence[str],
-    data_args: DataArguments,
-    stage = None,
-    delta = None,
-    cur = None
+    sources: Sequence[str], data_args: DataArguments, stage=None, delta=None, cur=None
 ) -> Dict:
     """
-        process image token's representation
+    process image token's representation
     """
     is_multimodal = data_args.is_multimodal
     if not is_multimodal:
@@ -386,13 +423,26 @@ def preprocess_multimodal(
 
     for source in sources:
         for sentence in source:
-            if DEFAULT_IMAGE_TOKEN in sentence['value']:
-                sentence['value'] = sentence['value'].replace(DEFAULT_IMAGE_TOKEN, '').strip()
-                sentence['prompt'] = copy.deepcopy(sentence['value'])
-                sentence['value'] = '\n\nStage:' + stage + '\n\nPrevious displacement:' + delta  + '\n\nCurrent position:' + cur + '\n\nCurrent image:' + DEFAULT_IMAGE_TOKEN + '\n\nInstruction:' + sentence['value']
-                sentence['value'] = sentence['value'].strip()
+            if DEFAULT_IMAGE_TOKEN in sentence["value"]:
+                sentence["value"] = sentence["value"].replace(DEFAULT_IMAGE_TOKEN, "").strip()
+                sentence["prompt"] = copy.deepcopy(sentence["value"])
+                sentence["value"] = (
+                    "\n\nStage:"
+                    + stage
+                    + "\n\nPrevious displacement:"
+                    + delta
+                    + "\n\nCurrent position:"
+                    + cur
+                    + "\n\nCurrent image:"
+                    + DEFAULT_IMAGE_TOKEN
+                    + "\n\nInstruction:"
+                    + sentence["value"]
+                )
+                sentence["value"] = sentence["value"].strip()
                 if "mmtag" in conversation_lib.default_conversation.version:
-                    sentence['value'] = sentence['value'].replace(DEFAULT_IMAGE_TOKEN, '<Image>' + DEFAULT_IMAGE_TOKEN + '</Image>')
+                    sentence["value"] = sentence["value"].replace(
+                        DEFAULT_IMAGE_TOKEN, "<Image>" + DEFAULT_IMAGE_TOKEN + "</Image>"
+                    )
             replace_token = DEFAULT_IMAGE_TOKEN
             if data_args.mm_use_im_start_end:
                 replace_token = DEFAULT_IM_START_TOKEN + replace_token + DEFAULT_IM_END_TOKEN
@@ -402,9 +452,7 @@ def preprocess_multimodal(
 
 
 def preprocess_multimodal_movie(
-    sources: Sequence[str],
-    data_args: DataArguments,
-    video_inputs: str
+    sources: Sequence[str], data_args: DataArguments, video_inputs: str
 ) -> Dict:
     is_multimodal = data_args.is_multimodal
     if not is_multimodal:
@@ -412,8 +460,8 @@ def preprocess_multimodal_movie(
 
     for source in sources:
         for sentence in source:
-            if DEFAULT_IMAGE_TOKEN in sentence['value']:
-                prompt = sentence['value'].replace(DEFAULT_IMAGE_TOKEN, '').strip()
+            if DEFAULT_IMAGE_TOKEN in sentence["value"]:
+                prompt = sentence["value"].replace(DEFAULT_IMAGE_TOKEN, "").strip()
             replace_token = video_inputs
             if data_args.mm_use_im_start_end:
                 replace_token = DEFAULT_IM_START_TOKEN + replace_token + DEFAULT_IM_END_TOKEN
@@ -426,7 +474,7 @@ def preprocess_imgsp_v1(
     sources,
     tokenizer: transformers.PreTrainedTokenizer,
     has_image: bool = False,
-    img_token: str = '<image>',
+    img_token: str = "<image>",
     refine_prompt: bool = False,
 ) -> Dict:
     conv = conversation_lib.default_conversation.copy()
@@ -445,15 +493,15 @@ def preprocess_imgsp_v1(
         for j, sentence in enumerate(source):
             role = roles[sentence["from"]]
             assert role == conv.roles[j % 2], f"{i}"
-            
+
             # add guided prompt
-            if role==conv.roles[0]:
-                guided_sent = sentence["value"].replace(DEFAULT_IMAGE_TOKEN, '').replace('\n', '')
+            if role == conv.roles[0]:
+                guided_sent = sentence["value"].replace(DEFAULT_IMAGE_TOKEN, "").replace("\n", "")
                 if refine_prompt:
                     # only keep the useful part of the prompt
-                    if '\n' in guided_sent:
-                        for _sent in guided_sent.split('\n'):
-                            if '?' in _sent:
+                    if "\n" in guided_sent:
+                        for _sent in guided_sent.split("\n"):
+                            if "?" in _sent:
                                 guided_sent = _sent
                                 break
                 guided_prompt.append(guided_sent)
@@ -461,13 +509,13 @@ def preprocess_imgsp_v1(
             if img_token in sentence["value"]:
                 img_in_text = True
             # add image token to all sentence if multimoal input
-            if role==conv.roles[0] and img_in_text and img_token not in sentence["value"]:
+            if role == conv.roles[0] and img_in_text and img_token not in sentence["value"]:
                 # randomly add image token to the beginning or end of the sentence
-                if random.randint(0,1)==0:
-                    img_conv = img_token + '\n' + sentence["value"]
+                if random.randint(0, 1) == 0:
+                    img_conv = img_token + "\n" + sentence["value"]
                 else:
-                    img_conv = sentence["value"] + '\n' + img_token
-                
+                    img_conv = sentence["value"] + "\n" + img_token
+
                 conv.append_message(role, img_conv)
             else:
                 conv.append_message(role, sentence["value"])
@@ -475,7 +523,13 @@ def preprocess_imgsp_v1(
 
     # Tokenize conversations
     if has_image:
-        input_ids = torch.stack([tokenizer_image_token(prompt, tokenizer, return_tensors='pt') for prompt in conversations], dim=0)
+        input_ids = torch.stack(
+            [
+                tokenizer_image_token(prompt, tokenizer, return_tensors="pt")
+                for prompt in conversations
+            ],
+            dim=0,
+        )
     else:
         input_ids = tokenizer(
             conversations,
@@ -521,10 +575,7 @@ def preprocess_imgsp_v1(
         if cur_len < tokenizer.model_max_length:
             if cur_len != total_len:
                 target[:] = IGNORE_INDEX
-                print(
-                    f"WARNING: tokenization mismatch: {cur_len} vs. {total_len}."
-                    f" (ignored)"
-                )
+                print(f"WARNING: tokenization mismatch: {cur_len} vs. {total_len}." f" (ignored)")
 
     return dict(
         input_ids=input_ids,
@@ -537,7 +588,7 @@ def preprocess_imgsp_uav(
     sources,
     tokenizer: transformers.PreTrainedTokenizer,
     has_image: bool = False,
-    img_token: str = '<image>',
+    img_token: str = "<image>",
     refine_prompt: bool = False,
 ) -> Dict:
     conv = conversation_lib.default_conversation.copy()
@@ -556,24 +607,31 @@ def preprocess_imgsp_uav(
         for j, sentence in enumerate(source):
             role = roles[sentence["from"]]
             assert role == conv.roles[j % 2], f"{i}"
-            
+
             # add guided prompt
-            if role==conv.roles[0]:
-                guided_sent = sentence["prompt"].replace(DEFAULT_IMAGE_TOKEN, '').replace('\n', '')
+            if role == conv.roles[0]:
+                guided_sent = sentence["prompt"].replace(DEFAULT_IMAGE_TOKEN, "").replace("\n", "")
                 if refine_prompt:
                     # only keep the useful part of the prompt
-                    object_description = guided_sent.split('degrees from you.')[-1].replace('Please control the drone and find the target.', '').strip()
-                    guided_sent = 'Please pay attention to the obstacles in images and approach the object described below: ' + object_description
+                    object_description = (
+                        guided_sent.split("degrees from you.")[-1]
+                        .replace("Please control the drone and find the target.", "")
+                        .strip()
+                    )
+                    guided_sent = (
+                        "Please pay attention to the obstacles in images and approach the object described below: "
+                        + object_description
+                    )
 
                 guided_prompt.append(guided_sent)
             # check if image token in text
             if img_token in sentence["value"]:
                 img_in_text = True
             # add image token to all sentence if multimoal input
-            if role==conv.roles[0] and img_in_text and img_token not in sentence["value"]:
+            if role == conv.roles[0] and img_in_text and img_token not in sentence["value"]:
                 # randomly add image token to the beginning or end of the sentence
-                img_conv = img_token + '\n' + sentence["value"]
-                
+                img_conv = img_token + "\n" + sentence["value"]
+
                 conv.append_message(role, img_conv)
             else:
                 conv.append_message(role, sentence["value"])
@@ -581,7 +639,13 @@ def preprocess_imgsp_uav(
 
     # Tokenize conversations
     if has_image:
-        input_ids = torch.stack([tokenizer_image_token(prompt, tokenizer, return_tensors='pt') for prompt in conversations], dim=0)
+        input_ids = torch.stack(
+            [
+                tokenizer_image_token(prompt, tokenizer, return_tensors="pt")
+                for prompt in conversations
+            ],
+            dim=0,
+        )
     else:
         input_ids = tokenizer(
             conversations,
@@ -591,12 +655,12 @@ def preprocess_imgsp_uav(
             truncation=True,
         ).input_ids
 
-    # add wp embedding, input_ids[-1] is </s>, 
+    # add wp embedding, input_ids[-1] is </s>,
     input_ids_pad_wp = torch.zeros(input_ids.shape[0], input_ids.shape[1] + 1, dtype=torch.long)
     input_ids_pad_wp[:, :-2] = input_ids[:, :-1]
     input_ids_pad_wp[:, -2] = WAYPOINT_INPUT_TOKEN
     input_ids_pad_wp[:, -1] = input_ids[:, -1]
-    
+
     targets = input_ids.clone()
 
     assert conv.sep_style == conversation_lib.SeparatorStyle.TWO
@@ -639,14 +703,14 @@ def preprocess_imgsp_uav(
     targets_pad_wp[:, :-2] = targets[:, :-1]
     targets_pad_wp[:, -2] = WAYPOINT_LABEL_TOKEN
     targets_pad_wp[:, -1] = targets[:, -1]
-    
+
     # print(input_ids_pad_wp)
     return dict(
         input_ids=input_ids_pad_wp,
         labels=targets_pad_wp,
         prompt=guided_prompt,
     )
- 
+
 
 def preprocess(
     sources: Sequence[str],
@@ -663,21 +727,29 @@ def preprocess(
     4. Make a deepcopy as the target. Mask human words with IGNORE_INDEX.
     """
     if conversation_lib.default_conversation.version.startswith("imgsp_uav"):
-        return preprocess_imgsp_uav(sources, tokenizer, has_image=has_image, refine_prompt=refine_prompt)
+        return preprocess_imgsp_uav(
+            sources, tokenizer, has_image=has_image, refine_prompt=refine_prompt
+        )
     elif conversation_lib.default_conversation.version.startswith("imgsp"):
-        return preprocess_imgsp_v1(sources, tokenizer, has_image=has_image, refine_prompt=refine_prompt)
+        return preprocess_imgsp_v1(
+            sources, tokenizer, has_image=has_image, refine_prompt=refine_prompt
+        )
     # add end signal and concatenate together
     conversations = []
     for source in sources:
         header = f"{conversation_lib.default_conversation.system}\n\n"
         conversation = _add_speaker_and_signal(header, source)
         conversations.append(conversation)
+
     # tokenize conversations
     def get_tokenize_len(prompts):
         return [len(tokenizer_image_token(prompt, tokenizer)) for prompt in prompts]
 
     if has_image:
-        input_ids = [tokenizer_image_token(prompt, tokenizer, return_tensors='pt') for prompt in conversations]
+        input_ids = [
+            tokenizer_image_token(prompt, tokenizer, return_tensors="pt")
+            for prompt in conversations
+        ]
     else:
         conversations_tokenized = _tokenize_fn(conversations, tokenizer)
         input_ids = conversations_tokenized["input_ids"]
@@ -687,7 +759,9 @@ def preprocess(
         if has_image:
             tokenized_lens = get_tokenize_len([header] + [s["value"] for s in source])
         else:
-            tokenized_lens = _tokenize_fn([header] + [s["value"] for s in source], tokenizer)["input_ids_lens"]
+            tokenized_lens = _tokenize_fn([header] + [s["value"] for s in source], tokenizer)[
+                "input_ids_lens"
+            ]
         speakers = [sentence["from"] for sentence in source]
         _mask_targets(target, tokenized_lens, speakers)
 
@@ -696,11 +770,12 @@ def preprocess(
 
 class LazySupervisedDataset(Dataset):
     """Dataset for supervised fine-tuning."""
-    RGB_FOLDER = ['frontcamera', 'leftcamera', 'rightcamera', 'rearcamera', 'downcamera']
-    
-    def __init__(self, data_path: str,
-                 tokenizer: transformers.PreTrainedTokenizer,
-                 data_args: DataArguments):
+
+    RGB_FOLDER = ["frontcamera", "leftcamera", "rightcamera", "rearcamera", "downcamera"]
+
+    def __init__(
+        self, data_path: str, tokenizer: transformers.PreTrainedTokenizer, data_args: DataArguments
+    ):
         super(LazySupervisedDataset, self).__init__()
         list_data_dict = json.load(open(data_path, "r"))
 
@@ -718,26 +793,28 @@ class LazySupervisedDataset(Dataset):
     def lengths(self):
         length_list = []
         for sample in self.list_data_dict:
-            img_tokens = 128 if 'image' in sample else 0
-            length_list.append(sum(len(conv['value'].split()) for conv in sample['conversations']) + img_tokens)
+            img_tokens = 128 if "image" in sample else 0
+            length_list.append(
+                sum(len(conv["value"].split()) for conv in sample["conversations"]) + img_tokens
+            )
         return length_list
 
     @property
     def modality_lengths(self):
         length_list = []
         for sample in self.list_data_dict:
-            cur_len = sum(len(conv['value'].split()) for conv in sample['conversations'])
-            cur_len = cur_len if ('image' in sample) or ('video' in sample) else -cur_len
+            cur_len = sum(len(conv["value"].split()) for conv in sample["conversations"])
+            cur_len = cur_len if ("image" in sample) or ("video" in sample) else -cur_len
             length_list.append(cur_len)
         return length_list
-    
+
     def find_cruise_height_idx(self, trajectory):
         z_values = np.asarray(trajectory)[:, 2]
         z_diffs = np.diff(z_values)
         threshold = 0.1
         small_diff_indices = np.where(np.abs(z_diffs) < threshold)[0]
         if len(small_diff_indices) == 0:
-            
+
             cruise_height_idx = 0
             land_idx = len(z_diffs)
         else:
@@ -746,92 +823,108 @@ class LazySupervisedDataset(Dataset):
             if land_idx == len(z_diffs):
                 land_idx = small_diff_indices[-2] + 1
         return cruise_height_idx, land_idx
-    
+
     def get_stage(self, trajectory, frame_num):
-        def turning_stage(p0,p1,p2):
+        def turning_stage(p0, p1, p2):
             prev_vec = p1 - p0
             now_vec = p2 - p1
-            delta_angle = np.arccos(np.dot(prev_vec, now_vec) / (np.linalg.norm(prev_vec)+ 1e-6) / (np.linalg.norm(now_vec)+ 1e-6)) * 180 / np.pi
+            delta_angle = (
+                np.arccos(
+                    np.dot(prev_vec, now_vec)
+                    / (np.linalg.norm(prev_vec) + 1e-6)
+                    / (np.linalg.norm(now_vec) + 1e-6)
+                )
+                * 180
+                / np.pi
+            )
             if delta_angle > 25 and delta_angle < 120:
                 if int(np.cross(prev_vec, now_vec)) > 0:
-                    return 'right'
+                    return "right"
                 else:
-                    return 'left'
-            return 'cruise'
+                    return "left"
+            return "cruise"
+
         assist = 0
         trajectory = np.asarray(trajectory)
         z_values = trajectory[:, 2]
         now_z = z_values[frame_num - 1]
-        future_z = z_values[min(frame_num+2, len(z_values)-1)]
-        stage = 'cruise'
+        future_z = z_values[min(frame_num + 2, len(z_values) - 1)]
+        stage = "cruise"
         if now_z - future_z > 5:
-            stage = 'take off'
+            stage = "take off"
         elif now_z - future_z < -5:
-            stage = 'landing'
-        prev_vec = np.array([0,0,0])
+            stage = "landing"
+        prev_vec = np.array([0, 0, 0])
         if frame_num >= 2 and frame_num < len(trajectory):
-            prev_vec =  np.array(trajectory[frame_num - 1, :3] - trajectory[frame_num - 2, :3])
-            if stage == 'cruise':
-                stage = turning_stage(trajectory[frame_num - 2 ,:2], trajectory[frame_num - 1, :2], trajectory[frame_num, :2])
+            prev_vec = np.array(trajectory[frame_num - 1, :3] - trajectory[frame_num - 2, :3])
+            if stage == "cruise":
+                stage = turning_stage(
+                    trajectory[frame_num - 2, :2],
+                    trajectory[frame_num - 1, :2],
+                    trajectory[frame_num, :2],
+                )
         if frame_num >= 1 and frame_num < len(trajectory) - 1:
             future_p = trajectory[frame_num + 1, :2]
             next_p = trajectory[frame_num, :2]
-            next_stage = turning_stage(trajectory[frame_num-1, :2], next_p, future_p)
-            future_z = z_values[min(frame_num+3, len(z_values)-1)]
+            next_stage = turning_stage(trajectory[frame_num - 1, :2], next_p, future_p)
+            future_z = z_values[min(frame_num + 3, len(z_values) - 1)]
             if trajectory[frame_num, 2] - future_z < -5:
-                next_stage = 'landing'
-            if next_stage == 'left' or next_stage == 'right' or next_stage == 'landing':
+                next_stage = "landing"
+            if next_stage == "left" or next_stage == "right" or next_stage == "landing":
                 assist = 1
         return stage, prev_vec, assist
-        
+
     def __getitem__(self, i) -> Dict[str, torch.Tensor]:
+        return self._build_frame_item(i)
+
+    def _build_frame_item(self, i) -> Dict[str, torch.Tensor]:
         attempt, max_attempt = 0, 15
         ori_sources = None
         suffix = None
         while attempt < max_attempt:
             infos = self.list_data_dict[i]
-            traj_dir = os.path.join(self.dataset_path, *infos['json'].split('/')[:-1])
-            json_path = os.path.join(self.dataset_path, infos['json'])
-            frame_num = infos['frame']
+            traj_dir = os.path.join(self.dataset_path, *infos["json"].split("/")[:-1])
+            json_path = os.path.join(self.dataset_path, infos["json"])
+            frame_num = infos["frame"]
             break
-            
-        with open(json_path, 'r') as f:
+
+        with open(json_path, "r") as f:
             sources = json.load(f)
 
         if isinstance(i, int):
             sources = [sources]
         ori_sources = copy.deepcopy(sources)
-            
+
         assert len(sources) == 1, "Don't know why it is wrapped to a list"  # FIXME
-        
-        stage = ''
-        
-        if 'image_feature_path' in sources[0]:
+
+        stage = ""
+
+        if "image_feature_path" in sources[0]:
             """
             ### direct feature load
             # image_feature_path = sources[0]['image_feature_path']
             # t1 = time.time()
             # image_feature = np.load(image_feature_path)[:frame_num]
-            # t2 = time.time()       
+            # t2 = time.time()
             # print(f"Load image feature time: {t2-t1}")
             # fr, ca, tok, dim = image_feature.shape
             # image = torch.from_numpy(image_feature).view(fr * ca, tok, dim)
-            # rgb image load      
+            # rgb image load
             """
-            images_npy_path = os.path.join(traj_dir, 'rgb_imgs.tensor')
-            image = torch.load(images_npy_path)[(frame_num-1)*5:frame_num*5]
-            stage, future_delta, assist = self.get_stage(sources[0]['trajectory'], frame_num)
+            images_npy_path = os.path.join(traj_dir, "rgb_imgs.tensor")
+            image = torch.load(images_npy_path)[(frame_num - 1) * 5 : frame_num * 5]
+            stage, future_delta, assist = self.get_stage(sources[0]["trajectory"], frame_num)
 
-            cur_pos = sources[0]['trajectory'][frame_num - 1][:3]
-            x, y = ori_sources[0]['trajectory'][-1][0], ori_sources[0]['trajectory'][-1][1]
+            cur_pos = sources[0]["trajectory"][frame_num - 1][:3]
+            x, y = ori_sources[0]["trajectory"][-1][0], ori_sources[0]["trajectory"][-1][1]
             rotation_matrix = rotation_matrix_from_vector(x, y)
-            future_delta =  transform_point(future_delta, rotation_matrix)
+            future_delta = transform_point(future_delta, rotation_matrix)
             future_delta = future_delta / (np.linalg.norm(future_delta) + 1e-8)
-            future_delta_str = ','.join([str(round(x, 1)) for x in future_delta])
-            
+            future_delta_str = ",".join([str(round(x, 1)) for x in future_delta])
+
             cur_pos = transform_point(cur_pos, rotation_matrix)
-            cur_pos_str = ','.join([str(round(x, 1)) for x in cur_pos])
-            
+            cur_pos_str = ",".join([str(round(x, 1)) for x in cur_pos])
+
             """
             ### direct img load
             # processor = self.data_args.image_processor
@@ -847,26 +940,32 @@ class LazySupervisedDataset(Dataset):
             # image = processor.preprocess(history_images, return_tensors='pt')['pixel_values']
             # print(f"Load image time/frames: {t2-t1} / {frame_num}")
             """
-            sources = preprocess_multimodal(copy.deepcopy([e["conversations"] for e in sources]),
-                    self.data_args, stage=stage, delta = future_delta_str, cur = cur_pos_str)
+            sources = preprocess_multimodal(
+                copy.deepcopy([e["conversations"] for e in sources]),
+                self.data_args,
+                stage=stage,
+                delta=future_delta_str,
+                cur=cur_pos_str,
+            )
 
-        elif 'image' in sources[0]:
-            image_file = self.list_data_dict[i]['image']
+        elif "image" in sources[0]:
+            image_file = self.list_data_dict[i]["image"]
             image_folder = self.data_args.image_folder
             processor = self.data_args.image_processor
-            
+
             # convert image type for OCR VQA dataset
             if image_file is not None:
-                if 'ocr' in image_file:
+                if "ocr" in image_file:
                     if not os.path.exists(os.path.join(image_folder, image_file)):
                         image_file = image_file.replace(".jpg", ".png")
                 # convert image for VG dataset
-                elif 'VG_100K' in image_file:
-                    image_file = image_file.replace('VG_100K_2', 'images')
-                    image_file = image_file.replace('VG_100K', 'images')
-            
-            image = Image.open(os.path.join(image_folder, image_file)).convert('RGB')
-            if self.data_args.image_aspect_ratio == 'pad':
+                elif "VG_100K" in image_file:
+                    image_file = image_file.replace("VG_100K_2", "images")
+                    image_file = image_file.replace("VG_100K", "images")
+
+            image = Image.open(os.path.join(image_folder, image_file)).convert("RGB")
+            if self.data_args.image_aspect_ratio == "pad":
+
                 def expand2square(pil_img, background_color):
                     width, height = pil_img.size
                     if width == height:
@@ -879,110 +978,181 @@ class LazySupervisedDataset(Dataset):
                         result = Image.new(pil_img.mode, (height, height), background_color)
                         result.paste(pil_img, ((height - width) // 2, 0))
                         return result
-                image = expand2square(image, tuple(int(x*255) for x in processor.image_mean))
-                image = processor.preprocess(image, return_tensors='pt')['pixel_values'][0]
+
+                image = expand2square(image, tuple(int(x * 255) for x in processor.image_mean))
+                image = processor.preprocess(image, return_tensors="pt")["pixel_values"][0]
             else:
-                image = processor.preprocess(image, return_tensors='pt')['pixel_values'][0]
+                image = processor.preprocess(image, return_tensors="pt")["pixel_values"][0]
             sources = preprocess_multimodal(
-                copy.deepcopy([e["conversations"] for e in sources]),
-                self.data_args)
-        elif 'video' in sources[0]:
-            video_file = self.list_data_dict[i]['video']
-            
-            video_start_idx = self.list_data_dict[i].get('start_idx', 0)
-            video_end_idx = self.list_data_dict[i].get('end_idx', -1)
-            
+                copy.deepcopy([e["conversations"] for e in sources]), self.data_args
+            )
+        elif "video" in sources[0]:
+            video_file = self.list_data_dict[i]["video"]
+
+            video_start_idx = self.list_data_dict[i].get("start_idx", 0)
+            video_end_idx = self.list_data_dict[i].get("end_idx", -1)
+
             video_folder = self.data_args.video_folder
             video_file = os.path.join(video_folder, video_file)
-            suffix = video_file.split('.')[-1]
+            suffix = video_file.split(".")[-1]
             if not os.path.exists(video_file):
-                print('File {} not exist!'.format(video_file))
-            
-            if suffix == 'pkl':
-                video_info = pickle.load(open(video_file, 'rb'))
-                image = torch.from_numpy(video_info['feats'][:, 1:])
-                input_prompt = video_info['inputs'].replace('...', '')
+                print("File {} not exist!".format(video_file))
+
+            if suffix == "pkl":
+                video_info = pickle.load(open(video_file, "rb"))
+                image = torch.from_numpy(video_info["feats"][:, 1:])
+                input_prompt = video_info["inputs"].replace("...", "")
                 # replace the default image token with multiple tokens
-                input_prompt = input_prompt.replace(DEFAULT_IMAGE_TOKEN, 
-                                                    DEFAULT_IMAGE_TOKEN * self.data_args.video_token)
+                input_prompt = input_prompt.replace(
+                    DEFAULT_IMAGE_TOKEN, DEFAULT_IMAGE_TOKEN * self.data_args.video_token
+                )
                 sources, query_prompt = preprocess_multimodal_movie(
                     copy.deepcopy([e["conversations"] for e in sources]),
-                    self.data_args, input_prompt)
+                    self.data_args,
+                    input_prompt,
+                )
             else:
                 vr = VideoReader(video_file, ctx=cpu(0))
-                sample_fps = round(vr.get_avg_fps()/self.data_args.video_fps)
+                sample_fps = round(vr.get_avg_fps() / self.data_args.video_fps)
                 video_end_idx = len(vr) if video_end_idx == -1 else video_end_idx
                 frame_idx = [i for i in range(video_start_idx, video_end_idx, sample_fps)]
                 video = vr.get_batch(frame_idx).asnumpy()
                 processor = self.data_args.image_processor
-                image = processor.preprocess(video, return_tensors='pt')['pixel_values']
+                image = processor.preprocess(video, return_tensors="pt")["pixel_values"]
                 sources = preprocess_multimodal(
-                    copy.deepcopy([e["conversations"] for e in sources]),
-                    self.data_args)
+                    copy.deepcopy([e["conversations"] for e in sources]), self.data_args
+                )
         else:
             sources = copy.deepcopy([e["conversations"] for e in sources])
-                
-        has_image = (image is not None)
+
+        has_image = image is not None
         data_dict = preprocess(
             sources,
             self.tokenizer,
             has_image=has_image,
             prompt=self.data_args.input_prompt,
-            refine_prompt=self.data_args.refine_prompt)
-        
-        if 'prompt' in data_dict:
-            prompt = data_dict['prompt']
+            refine_prompt=self.data_args.refine_prompt,
+        )
+
+        if "prompt" in data_dict:
+            prompt = data_dict["prompt"]
         else:
             prompt = None
-        
-        if suffix == 'pkl':
+
+        if suffix == "pkl":
             prompt = [query_prompt]
 
         if isinstance(i, int):
-            data_dict = dict(input_ids=data_dict["input_ids"][0],
-                             labels=data_dict["labels"][0])
+            data_dict = dict(input_ids=data_dict["input_ids"][0], labels=data_dict["labels"][0])
 
-        if 'image_feature_path' in ori_sources[0]:
-            data_dict['image'] = image
-            trajectory_data = np.array(ori_sources[0]['trajectory'])
+        if "image_feature_path" in ori_sources[0]:
+            data_dict["image"] = image
+            trajectory_data = np.array(ori_sources[0]["trajectory"])
             history_waypoint = trajectory_data[0:frame_num, 0:3]
-            waypoint = trajectory_data[frame_num:min(ori_sources[0]['length'], frame_num + 7), 0:3]
+            waypoint = trajectory_data[
+                frame_num : min(ori_sources[0]["length"], frame_num + 7), 0:3
+            ]
             if len(waypoint) == 0:
                 waypoint = np.array([history_waypoint[-1] for i in range(7)])
             elif len(waypoint) < 7:
-                waypoint = np.array([waypoint[i] if i < len(waypoint) else waypoint[-1] for i in range(7)])
+                waypoint = np.array(
+                    [waypoint[i] if i < len(waypoint) else waypoint[-1] for i in range(7)]
+                )
 
             waypoint = waypoint - history_waypoint[-1]
-            x, y = ori_sources[0]['trajectory'][-1][0], ori_sources[0]['trajectory'][-1][1]
+            x, y = ori_sources[0]["trajectory"][-1][0], ori_sources[0]["trajectory"][-1][1]
             rotation_matrix = rotation_matrix_from_vector(x, y)
             history_waypoint = transform_point(history_waypoint, rotation_matrix)
             waypoint = transform_point(waypoint, rotation_matrix)
-            
+
             use_angle = True
             if use_angle:
                 waypoint = waypoint2angle(waypoint)
-            
-            data_dict['history_waypoint'] = torch.tensor(history_waypoint).view(-1)
-            data_dict['waypoint'] = torch.tensor(waypoint[0]).view(-1)
-            orientation = trajectory_data[frame_num-1, 3:6]
-            data_dict['orientation'] = torch.tensor(orientation).view(-1)
-            data_dict['is_help'] = torch.tensor(assist).view(-1)
-            
-        elif 'start_frame' in ori_sources[0]:
-            data_dict['image'] = image
-            data_dict['history_waypoint'] = torch.tensor(ori_sources[0]['history_waypoints']).view(-1)
-            data_dict['waypoint'] = torch.tensor(ori_sources[0]['future_waypoints']).view(-1)
-            data_dict['end'] = torch.tensor(int(ori_sources[0]['is_end'])).view(-1)
+
+            data_dict["history_waypoint"] = torch.tensor(history_waypoint).view(-1)
+            data_dict["waypoint"] = torch.tensor(waypoint[0]).view(-1)
+            orientation = trajectory_data[frame_num - 1, 3:6]
+            data_dict["orientation"] = torch.tensor(orientation).view(-1)
+            data_dict["is_help"] = torch.tensor(assist).view(-1)
+            data_dict["frame_num"] = torch.tensor(frame_num).view(
+                -1
+            )  # 流式训练：frame==1 → 该槽位换新 episode
+
+        elif "start_frame" in ori_sources[0]:
+            data_dict["image"] = image
+            data_dict["history_waypoint"] = torch.tensor(ori_sources[0]["history_waypoints"]).view(
+                -1
+            )
+            data_dict["waypoint"] = torch.tensor(ori_sources[0]["future_waypoints"]).view(-1)
+            data_dict["end"] = torch.tensor(int(ori_sources[0]["is_end"])).view(-1)
         elif self.data_args.is_multimodal:
             # image does not exist in the data, but the model is multimodal
             crop_size = self.data_args.image_processor.crop_size
-            data_dict['image'] = torch.zeros(3, crop_size['height'], crop_size['width'])
-        
+            data_dict["image"] = torch.zeros(3, crop_size["height"], crop_size["width"])
+
         # prompt exist in the data
         if prompt is not None:
-            data_dict['prompt'] = prompt
-        
+            data_dict["prompt"] = prompt
+
         return data_dict
+
+
+class EpisodeStepDataset(LazySupervisedDataset):
+    """流式训练数据集：一个 item = 一个 step（num_slots 帧已按槽位顺序排好）。
+
+    继承 LazySupervisedDataset 仅为复用 _build_frame_item / get_stage；
+    注意不能调用 super().__init__() —— 那会 random.shuffle list_data_dict，
+    而 schedule 里的 flat_idx 指向的是原始顺序。
+    """
+
+    def __init__(self, list_data_dict, steps, tokenizer, data_args):
+        self.dataset_path = data_args.dataset_path
+        self.tokenizer = tokenizer
+        self.list_data_dict = list_data_dict
+        self.data_args = data_args
+        self.steps = steps
+
+    def __len__(self):
+        return len(self.steps)
+
+    def __getitem__(self, t):
+        frames = []
+        for slot_id, flat_idx in self.steps[t]:
+            item = self._build_frame_item(flat_idx)
+            item["slot_id"] = torch.tensor(slot_id)
+            frames.append(item)
+        return frames
+
+
+def build_episode_schedule(list_data_dict, num_slots, seed=0, rank=0, world_size=1):
+    """槽位池离线模拟 → List[List[(slot_id, flat_idx)]]，每个元素 = 一个训练 step"""
+    rng = random.Random(seed)
+    eps = {}  # 按 episode 分组，组内按 frame 升序
+    for idx, e in enumerate(list_data_dict):
+        eps.setdefault(e["json"], []).append(idx)
+    ep_list = [
+        (path, sorted(idxs, key=lambda i: list_data_dict[i]["frame"])) for path, idxs in eps.items()
+    ]
+    ep_list = ep_list[rank::world_size]  # DDP：各 rank 认领自己的 episode
+    rng.shuffle(ep_list)  # episode 级 shuffle 在这里发生
+    queue, slots, steps = deque(ep_list), [None] * num_slots, []
+    while queue or any(s is not None for s in slots):
+        step = []
+        for s in range(num_slots):
+            if slots[s] is None and queue:
+                slots[s] = [queue.popleft(), 0]  # 新 ep 原地顶入槽 s，其它槽不动
+            if slots[s] is not None:
+                ep, ptr = slots[s]
+                step.append((s, ep[1][ptr]))
+                slots[s] = [ep, ptr + 1] if ptr + 1 < len(ep[1]) else None  # 放完→槽清空
+        if step:
+            steps.append(step)
+    # 方案A的实现简化：丢弃尾部不满 num_slots 的 step，保证行号恒等于槽号
+    # （MemorySmall 的 bank 行按槽位索引，无需 slot_ids 映射）。
+    # 代价是每个 rank 损失尾部 <1% 的帧；若以后要保留尾部短 step，
+    # 给 MemorySmall 加 slot_ids 参数即可（collator 已把 slot_ids 传出来）。
+    steps = [s for s in steps if len(s) == num_slots]
+    return steps
 
 
 @dataclass
@@ -990,60 +1160,109 @@ class DataCollatorForSupervisedDataset(object):
     """Collate examples for supervised fine-tuning."""
 
     tokenizer: transformers.PreTrainedTokenizer
-    
 
     def __call__(self, instances: Sequence[Dict]) -> Dict[str, torch.Tensor]:
-        input_ids, labels = tuple([instance[key] for instance in instances]
-                                  for key in ("input_ids", "labels"))
+        input_ids, labels = tuple(
+            [instance[key] for instance in instances] for key in ("input_ids", "labels")
+        )
         input_ids = torch.nn.utils.rnn.pad_sequence(
-            input_ids,
-            batch_first=True,
-            padding_value=self.tokenizer.pad_token_id)
-        labels = torch.nn.utils.rnn.pad_sequence(labels,
-                                                 batch_first=True,
-                                                 padding_value=IGNORE_INDEX)
-        input_ids = input_ids[:, :self.tokenizer.model_max_length]
-        labels = labels[:, :self.tokenizer.model_max_length]
+            input_ids, batch_first=True, padding_value=self.tokenizer.pad_token_id
+        )
+        labels = torch.nn.utils.rnn.pad_sequence(
+            labels, batch_first=True, padding_value=IGNORE_INDEX
+        )
+        input_ids = input_ids[:, : self.tokenizer.model_max_length]
+        labels = labels[:, : self.tokenizer.model_max_length]
         batch = dict(
             input_ids=input_ids,
             labels=labels,
             attention_mask=input_ids.ne(self.tokenizer.pad_token_id),
         )
 
-        if 'image' in instances[0]:
-            images = [instance['image'] for instance in instances]
+        if "image" in instances[0]:
+            images = [instance["image"] for instance in instances]
             # TODO: maybe all list is a good thing
-            if all(x is not None and x.shape == images[0].shape for x in images) and len(images) > 1 and images[0].shape[-1] < 100:
-                batch['images'] = torch.stack(images)
+            if (
+                all(x is not None and x.shape == images[0].shape for x in images)
+                and len(images) > 1
+                and images[0].shape[-1] < 100
+            ):
+                batch["images"] = torch.stack(images)
             else:
-                batch['images'] = images
+                batch["images"] = images
 
-        if 'prompt' in instances[0]:
-            batch['prompts'] = [instance['prompt'] for instance in instances]
-        
-        if 'waypoint' in instances[0]:
-            batch['waypoints'] = torch.stack([instance['waypoint'] for instance in instances])
-            batch['historys'] = [instance['history_waypoint'] for instance in instances]
-        
-        if 'orientation' in instances[0]:
-            batch['orientations'] = torch.stack([instance['orientation'] for instance in instances])
-        
-        if 'end' in instances[0]:
-            batch['ends'] = torch.stack([instance['end'] for instance in instances]).squeeze()
-            
+        if "prompt" in instances[0]:
+            batch["prompts"] = [instance["prompt"] for instance in instances]
+
+        if "waypoint" in instances[0]:
+            batch["waypoints"] = torch.stack([instance["waypoint"] for instance in instances])
+            batch["historys"] = [instance["history_waypoint"] for instance in instances]
+
+        if "orientation" in instances[0]:
+            batch["orientations"] = torch.stack([instance["orientation"] for instance in instances])
+
+        if "end" in instances[0]:
+            batch["ends"] = torch.stack([instance["end"] for instance in instances]).squeeze()
+
+        # ---- 流式训练（group_by_episode）附加的槽位元信息 ----
+        if "slot_id" in instances[0]:
+            batch["slot_ids"] = torch.stack([instance["slot_id"] for instance in instances])
+        if "frame_num" in instances[0]:
+            batch["slot_starts"] = torch.tensor(
+                [int(instance["frame_num"]) == 1 for instance in instances]
+            )
+
         return batch
 
 
-def make_supervised_data_module(tokenizer: transformers.PreTrainedTokenizer,
-                                data_args) -> Dict:
+@dataclass
+class EpisodeStepCollator(DataCollatorForSupervisedDataset):
+    """流式训练 collator：DataLoader(batch_size=1) 取出的是一个 step
+    （帧字典的列表），平铺成单帧样本序列后复用帧级拼批逻辑。"""
+
+    def __call__(self, batch_of_steps: Sequence[Sequence[Dict]]) -> Dict[str, torch.Tensor]:
+        instances = [frame for step in batch_of_steps for frame in step]
+        return super().__call__(instances)
+
+
+def make_supervised_data_module(
+    tokenizer: transformers.PreTrainedTokenizer,
+    data_args,
+    training_args=None,
+) -> Dict:
     """Make dataset and collator for supervised fine-tuning."""
-    train_dataset = LazySupervisedDataset(tokenizer=tokenizer,
-                                data_path=data_args.data_path,
-                                data_args=data_args)
-    data_collator = DataCollatorForSupervisedDataset(tokenizer=tokenizer)
-    return dict(train_dataset=train_dataset,
-                eval_dataset=None,
-                data_collator=data_collator)
+    if training_args is not None and getattr(training_args, "group_by_episode", False):
+        list_data_dict = json.load(open(data_args.data_path, "r"))
+        rank = max(training_args.local_rank, 0)
+        world_size = training_args.world_size
+        num_slots = training_args.per_device_train_batch_size
+        steps = build_episode_schedule(
+            list_data_dict,
+            num_slots,
+            seed=training_args.seed,
+            rank=rank,
+            world_size=world_size,
+        )
+        # DDP：各 rank 的 episode 分片帧数不同 → 步数不同，对齐到全局最小，
+        # 否则 allreduce 时快的 rank 会永远等待慢的 rank（训练挂死）。
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            min_steps = torch.tensor(len(steps), dtype=torch.long, device=training_args.device)
+            torch.distributed.all_reduce(min_steps, op=torch.distributed.ReduceOp.MIN)
+            steps = steps[: int(min_steps.item())]
+        num_frames = sum(len(s) for s in steps)
+        rank0_print(
+            f"[episode-stream] rank={rank}/{world_size}, slots={num_slots}, "
+            f"steps={len(steps)}, frames={num_frames}"
+        )
+        train_dataset = EpisodeStepDataset(list_data_dict, steps, tokenizer, data_args)
+        data_collator = EpisodeStepCollator(tokenizer=tokenizer)
+    else:
+        train_dataset = LazySupervisedDataset(
+            tokenizer=tokenizer, data_path=data_args.data_path, data_args=data_args
+        )
+        data_collator = DataCollatorForSupervisedDataset(tokenizer=tokenizer)
+    return dict(train_dataset=train_dataset, eval_dataset=None, data_collator=data_collator)
+
 
 def check_lora_targets(model, target_modules):
     import torch.nn as nn
@@ -1073,40 +1292,55 @@ def check_lora_targets(model, target_modules):
 
     print("LoRA target check passed.\n")
 
+
 def train():
     global local_rank
 
-    parser = transformers.HfArgumentParser(
-        (ModelArguments, DataArguments, TrainingArguments))
+    parser = transformers.HfArgumentParser((ModelArguments, DataArguments, TrainingArguments))
     model_args, data_args, training_args = parser.parse_args_into_dataclasses()
     local_rank = training_args.local_rank
-    compute_dtype = (torch.float16 if training_args.fp16 else (torch.bfloat16 if training_args.bf16 else torch.float32))
+    compute_dtype = (
+        torch.float16
+        if training_args.fp16
+        else (torch.bfloat16 if training_args.bf16 else torch.float32)
+    )
     bnb_model_from_pretrained_args = dict(
-        torch_dtype=(torch.float32 if training_args.fp16 else (torch.bfloat16 if training_args.bf16 else torch.float32)),
+        torch_dtype=(
+            torch.float32
+            if training_args.fp16
+            else (torch.bfloat16 if training_args.bf16 else torch.float32)
+        ),
     )
     if training_args.bits in [4, 8]:
         from transformers import BitsAndBytesConfig
-        bnb_model_from_pretrained_args.update(dict(
-            device_map={"": training_args.device},
-            load_in_4bit=training_args.bits == 4,
-            load_in_8bit=training_args.bits == 8,
-            quantization_config=BitsAndBytesConfig(
+
+        bnb_model_from_pretrained_args.update(
+            dict(
+                device_map={"": training_args.device},
                 load_in_4bit=training_args.bits == 4,
                 load_in_8bit=training_args.bits == 8,
-                llm_int8_threshold=6.0,
-                llm_int8_has_fp16_weight=False,
-                bnb_4bit_compute_dtype=compute_dtype,
-                bnb_4bit_use_double_quant=training_args.double_quant,
-                bnb_4bit_quant_type=training_args.quant_type # {'fp4', 'nf4'}
+                quantization_config=BitsAndBytesConfig(
+                    load_in_4bit=training_args.bits == 4,
+                    load_in_8bit=training_args.bits == 8,
+                    llm_int8_threshold=6.0,
+                    llm_int8_has_fp16_weight=False,
+                    bnb_4bit_compute_dtype=compute_dtype,
+                    bnb_4bit_use_double_quant=training_args.double_quant,
+                    bnb_4bit_quant_type=training_args.quant_type,  # {'fp4', 'nf4'}
+                ),
             )
-        ))
+        )
 
-    config = transformers.AutoConfig.from_pretrained(model_args.model_name_or_path, trust_remote_code=True)
+    config = transformers.AutoConfig.from_pretrained(
+        model_args.model_name_or_path, trust_remote_code=True
+    )
     orig_rope_scaling = getattr(config, "rope_scaling", None)
     if orig_rope_scaling is None:
         orig_rope_scaling = {"factor": 1}
 
-    orig_rope_scaling_factor = orig_rope_scaling["factor"] if "factor" in orig_rope_scaling.keys() else 1
+    orig_rope_scaling_factor = (
+        orig_rope_scaling["factor"] if "factor" in orig_rope_scaling.keys() else 1
+    )
     orig_ctx_len = getattr(config, "max_position_embeddings", None)
     if orig_ctx_len:
         orig_ctx_len *= orig_rope_scaling_factor
@@ -1117,30 +1351,41 @@ def train():
     model = LlavaLlamaAttForCausalLM.from_pretrained(
         model_args.model_name_or_path,
         use_angle_and_norm_loss=model_args.use_angle_and_norm_loss,
+        batch_size=training_args.per_device_train_batch_size,
         config=config,
         cache_dir=training_args.cache_dir,
-        **bnb_model_from_pretrained_args
+        **bnb_model_from_pretrained_args,
     )
     model.config.use_cache = False
 
     if model_args.freeze_backbone:
-        model.model.requires_grad_(False)
+        model.requires_grad_(False)
 
     if training_args.bits in [4, 8]:
         from peft import prepare_model_for_kbit_training
-        model.config.torch_dtype=(torch.float32 if training_args.fp16 else (torch.bfloat16 if training_args.bf16 else torch.float32))
-        model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=training_args.gradient_checkpointing)
+
+        model.config.torch_dtype = (
+            torch.float32
+            if training_args.fp16
+            else (torch.bfloat16 if training_args.bf16 else torch.float32)
+        )
+        model = prepare_model_for_kbit_training(
+            model, use_gradient_checkpointing=training_args.gradient_checkpointing
+        )
 
     if training_args.gradient_checkpointing:
         if hasattr(model, "enable_input_require_grads"):
             model.enable_input_require_grads()
         else:
+
             def make_inputs_require_grad(module, input, output):
                 output.requires_grad_(True)
+
             model.get_input_embeddings().register_forward_hook(make_inputs_require_grad)
 
     if training_args.lora_enable:
         from peft import LoraConfig, get_peft_model
+
         target_modules = [
             "v_proj",
             "up_proj",
@@ -1154,7 +1399,7 @@ def train():
             r=training_args.lora_r,
             lora_alpha=training_args.lora_alpha,
             target_modules=target_modules,
-            layers_to_transform=[i for i in range(0, 32)], 
+            layers_to_transform=[i for i in range(0, 32)],
             lora_dropout=training_args.lora_dropout,
             bias=training_args.lora_bias,
             task_type="CAUSAL_LM",
@@ -1168,12 +1413,15 @@ def train():
         check_lora_targets(model, target_modules)
         model = get_peft_model(model, lora_config)
 
-    if 'mpt' in model_args.model_name_or_path:
+    if training_args.bits == 16 and training_args.bf16:
+        model.to(torch.bfloat16)
+
+    if "mpt" in model_args.model_name_or_path:
         tokenizer = transformers.AutoTokenizer.from_pretrained(
             model_args.model_name_or_path,
             cache_dir=training_args.cache_dir,
             model_max_length=training_args.model_max_length,
-            padding_side="right"
+            padding_side="right",
         )
     else:
         tokenizer = transformers.AutoTokenizer.from_pretrained(
@@ -1196,19 +1444,22 @@ def train():
     else:
         tokenizer.pad_token = tokenizer.unk_token
         if model_args.version in conversation_lib.conv_templates:
-            conversation_lib.default_conversation = conversation_lib.conv_templates[model_args.version]
+            conversation_lib.default_conversation = conversation_lib.conv_templates[
+                model_args.version
+            ]  # imgsp_uav
         else:
             conversation_lib.default_conversation = conversation_lib.conv_templates["vicuna_v1"]
 
     if model_args.vision_tower is not None:
         model.get_model().initialize_vision_modules(
-            model_args=model_args,
-            fsdp=training_args.fsdp,
-            max_token=training_args.model_max_length
+            model_args=model_args, fsdp=training_args.fsdp, max_token=training_args.model_max_length
         )
-        
+
         vision_tower = model.get_vision_tower()
-        vision_tower.to(dtype=torch.bfloat16 if training_args.bf16 else torch.float16, device=training_args.device)
+        vision_tower.to(
+            dtype=torch.bfloat16 if training_args.bf16 else torch.float16,
+            device=training_args.device,
+        )
 
         data_args.image_processor = vision_tower.image_processor
         data_args.is_multimodal = True
@@ -1216,7 +1467,9 @@ def train():
         model.config.image_aspect_ratio = data_args.image_aspect_ratio
         model.config.image_grid_pinpoints = data_args.image_grid_pinpoints
 
-        model.config.tune_mm_mlp_adapter = training_args.tune_mm_mlp_adapter = model_args.tune_mm_mlp_adapter
+        model.config.tune_mm_mlp_adapter = training_args.tune_mm_mlp_adapter = (
+            model_args.tune_mm_mlp_adapter
+        )
         if model_args.tune_mm_mlp_adapter:
             model.requires_grad_(False)
             for p in model.get_model().mm_projector.parameters():
@@ -1227,38 +1480,54 @@ def train():
             for p in model.get_model().mm_projector.parameters():
                 p.requires_grad = False
 
+        if model_args.tune_memory_module:
+            for p in model.memory_module.parameters():
+                p.requires_grad = True
+
         if training_args.bits in [4, 8]:
             model.get_model().mm_projector.to(dtype=compute_dtype, device=training_args.device)
 
-        model.config.mm_use_im_start_end = data_args.mm_use_im_start_end = model_args.mm_use_im_start_end
+        model.config.mm_use_im_start_end = data_args.mm_use_im_start_end = (
+            model_args.mm_use_im_start_end
+        )
         training_args.use_im_start_end = model_args.mm_use_im_start_end
         model.config.mm_use_im_patch_token = model_args.mm_use_im_patch_token
         model.initialize_vision_tokenizer(model_args, tokenizer=tokenizer)
-        
-    smarter_tokenizer_and_embedding_resize(special_tokens_list=['<wp>', '<his>'], tokenizer=tokenizer, model=model)
-      
-    model.get_special_token_id({'<wp>': tokenizer.encode('<wp>')[1], '<his>': tokenizer.encode('<his>')[1],
-                                ',': tokenizer.encode(',')[1], ';': tokenizer.encode(';')[1]})
+
+    smarter_tokenizer_and_embedding_resize(
+        special_tokens_list=["<wp>", "<his>"], tokenizer=tokenizer, model=model
+    )
+
+    model.get_special_token_id(
+        {
+            "<wp>": tokenizer.encode("<wp>")[1],
+            "<his>": tokenizer.encode("<his>")[1],
+            ",": tokenizer.encode(",")[1],
+            ";": tokenizer.encode(";")[1],
+        }
+    )
 
     # all the attention modules require grad
     model.get_model().initialize_attention_modules(model_args)
-    
+
     if training_args.bits in [4, 8]:
         from peft.tuners.lora import LoraLayer
+
         for name, module in model.named_modules():
             if isinstance(module, LoraLayer):
                 if training_args.bf16:
                     module = module.to(torch.bfloat16)
-            if 'norm' in name:
+            if "norm" in name:
                 module = module.to(torch.float32)
-            if 'lm_head' in name or 'embed_tokens' in name:
-                if hasattr(module, 'weight'):
+            if "lm_head" in name or "embed_tokens" in name:
+                if hasattr(module, "weight"):
                     if training_args.bf16 and module.weight.dtype == torch.float32:
                         module = module.to(torch.bfloat16)
 
-    data_module = make_supervised_data_module(tokenizer=tokenizer,
-                                              data_args=data_args)
-    
+    data_module = make_supervised_data_module(
+        tokenizer=tokenizer, data_args=data_args, training_args=training_args
+    )
+
     if model_args.tune_waypoint_predictor:
         for p in model.waypoint_emb.parameters():
             p.requires_grad = True
@@ -1270,16 +1539,18 @@ def train():
             p.requires_grad = True
 
     for name, param in model.named_parameters():
-        if 'lora' in name:
+        if "lora" in name:
             param.requires_grad = True
         if param.requires_grad:
             print(f"Parameter name: {name}, Parameter shape: {param.shape}")
-    
-    model.print_trainable_parameters()
-    trainer = LLaVATrainer(model=model,
-                    tokenizer=tokenizer,
-                    args=training_args,
-                    **data_module)
+
+    if training_args.lora_enable:
+        model.print_trainable_parameters()  # 仅 PeftModel 有此方法
+    else:
+        trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
+        total = sum(p.numel() for p in model.parameters())
+        print(f"trainable params: {trainable:,} || all params: {total:,} || trainable%: {100 * trainable / total:.4f}")
+    trainer = LLaVATrainer(model=model, tokenizer=tokenizer, args=training_args, **data_module)
     if list(pathlib.Path(training_args.output_dir).glob("checkpoint-*")):
         trainer.train(resume_from_checkpoint=True)
     else:
@@ -1290,22 +1561,20 @@ def train():
 
     if training_args.lora_enable:
         print("saving model...")
-        state_dict = get_peft_state_maybe_zero_3(
-            model.named_parameters(), training_args.lora_bias
-        )
-        non_lora_state_dict = get_peft_state_non_lora_maybe_zero_3(
-            model.named_parameters()
-        )
+        state_dict = get_peft_state_maybe_zero_3(model.named_parameters(), training_args.lora_bias)
+        non_lora_state_dict = get_peft_state_non_lora_maybe_zero_3(model.named_parameters())
         if training_args.local_rank == 0 or training_args.local_rank == -1:
             model.config.save_pretrained(training_args.output_dir)
             model.save_pretrained(training_args.output_dir, state_dict=state_dict)
-            torch.save(non_lora_state_dict, os.path.join(training_args.output_dir, 'non_lora_trainables.bin'))
+            torch.save(
+                non_lora_state_dict,
+                os.path.join(training_args.output_dir, "non_lora_trainables.bin"),
+            )
             safe_save_model_for_hf_trainer(trainer=trainer, output_dir=training_args.output_dir)
         print("saved.")
     else:
-        safe_save_model_for_hf_trainer(trainer=trainer,
-                                       output_dir=training_args.output_dir)
+        safe_save_model_for_hf_trainer(trainer=trainer, output_dir=training_args.output_dir)
 
-        
+
 if __name__ == "__main__":
     train()

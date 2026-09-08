@@ -8,7 +8,7 @@ import torch.nn as nn
 try:
     import smdistributed.modelparallel.torch as smp
 except:
-    print('no smdistributed.modelparallel.torch')
+    print("no smdistributed.modelparallel.torch")
 
 from fairscale.optim import OSS
 from torch.utils.data import Sampler
@@ -18,10 +18,7 @@ from transformers.pytorch_utils import ALL_LAYERNORM_LAYERS
 from transformers.trainer_pt_utils import (
     get_parameter_names,
 )
-from transformers.trainer_utils import (
-    ShardedDDPOption,
-    has_length
-)
+from transformers.trainer_utils import ShardedDDPOption, has_length
 from transformers.utils import (
     is_sagemaker_mp_enabled,
     logging,
@@ -32,7 +29,6 @@ import shutil
 import sys
 import time
 from typing import Any, Dict, List, Optional, Union
-
 
 # Integrations must be imported before ML frameworks:
 # isort: off
@@ -81,13 +77,15 @@ from typing import List, Optional, Union, Dict, Any
 logger = logging.get_logger(__name__)
 TRAINER_STATE_NAME = "trainer_state.json"
 
+
 def maybe_zero_3(param, ignore_status=False, name=None):
     from deepspeed import zero
     from deepspeed.runtime.zero.partition_parameters import ZeroParamStatus
+
     if hasattr(param, "ds_id"):
         if param.ds_status == ZeroParamStatus.NOT_AVAILABLE:
             if not ignore_status:
-                print(name, 'no ignore status')
+                print(name, "no ignore status")
         with zero.GatheredParameters([param]):
             param = param.data.detach().cpu().clone()
     else:
@@ -96,7 +94,9 @@ def maybe_zero_3(param, ignore_status=False, name=None):
 
 
 def get_mm_adapter_state_maybe_zero_3(named_params, keys_to_match):
-    to_return = {k: t for k, t in named_params if any(key_match in k for key_match in keys_to_match)}
+    to_return = {
+        k: t for k, t in named_params if any(key_match in k for key_match in keys_to_match)
+    }
     to_return = {k: maybe_zero_3(v, ignore_status=True, name=k).cpu() for k, v in to_return.items()}
     return to_return
 
@@ -132,11 +132,21 @@ def get_modality_length_grouped_indices(lengths, batch_size, world_size, generat
     assert len(mm_indices) > 0, "Should have at least one multimodal sample."
     assert len(lang_indices) > 0, "Should have at least one language sample."
 
-    mm_shuffle = [mm_indices[i] for i in get_length_grouped_indices(mm_lengths, batch_size, world_size, generator=None)]
-    lang_shuffle = [lang_indices[i] for i in get_length_grouped_indices(lang_lengths, batch_size, world_size, generator=None)]
+    mm_shuffle = [
+        mm_indices[i]
+        for i in get_length_grouped_indices(mm_lengths, batch_size, world_size, generator=None)
+    ]
+    lang_shuffle = [
+        lang_indices[i]
+        for i in get_length_grouped_indices(lang_lengths, batch_size, world_size, generator=None)
+    ]
     megabatch_size = world_size * batch_size
-    mm_megabatches = [mm_shuffle[i : i + megabatch_size] for i in range(0, len(mm_shuffle), megabatch_size)]
-    lang_megabatches = [lang_shuffle[i : i + megabatch_size] for i in range(0, len(lang_shuffle), megabatch_size)]
+    mm_megabatches = [
+        mm_shuffle[i : i + megabatch_size] for i in range(0, len(mm_shuffle), megabatch_size)
+    ]
+    lang_megabatches = [
+        lang_shuffle[i : i + megabatch_size] for i in range(0, len(lang_shuffle), megabatch_size)
+    ]
 
     last_mm = mm_megabatches[-1]
     last_lang = lang_megabatches[-1]
@@ -159,9 +169,15 @@ def get_length_grouped_indices(lengths, batch_size, world_size, generator=None, 
     # We need to use torch for the random part as a distributed sampler will set the random seed for torch.
     indices = torch.randperm(len(lengths), generator=generator)
     megabatch_size = world_size * batch_size
-    megabatches = [indices[i : i + megabatch_size].tolist() for i in range(0, len(lengths), megabatch_size)]
-    megabatches = [sorted(megabatch, key=lambda i: lengths[i], reverse=True) for megabatch in megabatches]
-    megabatches = [split_to_even_chunks(megabatch, lengths, world_size) for megabatch in megabatches]
+    megabatches = [
+        indices[i : i + megabatch_size].tolist() for i in range(0, len(lengths), megabatch_size)
+    ]
+    megabatches = [
+        sorted(megabatch, key=lambda i: lengths[i], reverse=True) for megabatch in megabatches
+    ]
+    megabatches = [
+        split_to_even_chunks(megabatch, lengths, world_size) for megabatch in megabatches
+    ]
 
     return [i for megabatch in megabatches for batch in megabatch for i in batch]
 
@@ -194,10 +210,15 @@ class LengthGroupedSampler(Sampler):
 
     def __iter__(self):
         if self.group_by_modality:
-            indices = get_modality_length_grouped_indices(self.lengths, self.batch_size, self.world_size, generator=self.generator)
+            indices = get_modality_length_grouped_indices(
+                self.lengths, self.batch_size, self.world_size, generator=self.generator
+            )
         else:
-            indices = get_length_grouped_indices(self.lengths, self.batch_size, self.world_size, generator=self.generator)
+            indices = get_length_grouped_indices(
+                self.lengths, self.batch_size, self.world_size, generator=self.generator
+            )
         return iter(indices)
+
 
 if is_accelerate_available():
     from accelerate import Accelerator, skip_first_batches
@@ -211,28 +232,39 @@ if is_accelerate_available():
             save_fsdp_model,
             save_fsdp_optimizer,
         )
-        
+
 if is_sagemaker_mp_enabled():
     import smdistributed.modelparallel.torch as smp
     from smdistributed.modelparallel import __version__ as SMP_VERSION
 
     IS_SAGEMAKER_MP_POST_1_10 = version.parse(SMP_VERSION) >= version.parse("1.10")
 
-    from .trainer_pt_utils import smp_forward_backward, smp_forward_only, smp_gather, smp_nested_concat
+    from .trainer_pt_utils import (
+        smp_forward_backward,
+        smp_forward_only,
+        smp_gather,
+        smp_nested_concat,
+    )
 else:
     IS_SAGEMAKER_MP_POST_1_10 = False
 
 if is_apex_available():
     from apex import amp
-    
+
 if is_torch_tpu_available(check_device=False):
     import torch_xla.core.xla_model as xm
     import torch_xla.debug.metrics as met
-    
+
+
 class LLaVATrainer(Trainer):
-    
+
     def _inner_training_loop(
-        self, batch_size=None, args=None, resume_from_checkpoint=None, trial=None, ignore_keys_for_eval=None
+        self,
+        batch_size=None,
+        args=None,
+        resume_from_checkpoint=None,
+        trial=None,
+        ignore_keys_for_eval=None,
     ):
         self.accelerator.free_memory()
         self._train_batch_size = batch_size
@@ -244,7 +276,9 @@ class LLaVATrainer(Trainer):
         # number of training epochs: num_train_epochs
         # number of training steps per epoch: num_update_steps_per_epoch
         # total number of training steps to execute: max_steps
-        total_train_batch_size = self._train_batch_size * args.gradient_accumulation_steps * args.world_size
+        total_train_batch_size = (
+            self._train_batch_size * args.gradient_accumulation_steps * args.world_size
+        )
 
         len_dataloader = None
         if has_length(train_dataloader):
@@ -374,13 +408,21 @@ class LLaVATrainer(Trainer):
         logger.info("***** Running training *****")
         logger.info(f"  Num examples = {num_examples:,}")
         logger.info(f"  Num Epochs = {num_train_epochs:,}")
-        logger.info(f"  Instantaneous batch size per device = {self.args.per_device_train_batch_size:,}")
+        logger.info(
+            f"  Instantaneous batch size per device = {self.args.per_device_train_batch_size:,}"
+        )
         if self.args.per_device_train_batch_size != self._train_batch_size:
-            logger.info(f"  Training with DataParallel so batch size has been adjusted to: {self._train_batch_size:,}")
-        logger.info(f"  Total train batch size (w. parallel, distributed & accumulation) = {total_train_batch_size:,}")
+            logger.info(
+                f"  Training with DataParallel so batch size has been adjusted to: {self._train_batch_size:,}"
+            )
+        logger.info(
+            f"  Total train batch size (w. parallel, distributed & accumulation) = {total_train_batch_size:,}"
+        )
         logger.info(f"  Gradient Accumulation steps = {args.gradient_accumulation_steps}")
         logger.info(f"  Total optimization steps = {max_steps:,}")
-        logger.info(f"  Number of trainable parameters = {get_model_param_count(model, trainable_only=True):,}")
+        logger.info(
+            f"  Number of trainable parameters = {get_model_param_count(model, trainable_only=True):,}"
+        )
 
         self.state.epoch = 0
         start_time = time.time()
@@ -392,10 +434,14 @@ class LLaVATrainer(Trainer):
         if resume_from_checkpoint is not None and os.path.isfile(
             os.path.join(resume_from_checkpoint, TRAINER_STATE_NAME)
         ):
-            self.state = TrainerState.load_from_json(os.path.join(resume_from_checkpoint, TRAINER_STATE_NAME))
+            self.state = TrainerState.load_from_json(
+                os.path.join(resume_from_checkpoint, TRAINER_STATE_NAME)
+            )
             epochs_trained = self.state.global_step // num_update_steps_per_epoch
             if not args.ignore_data_skip:
-                steps_trained_in_current_epoch = self.state.global_step % (num_update_steps_per_epoch)
+                steps_trained_in_current_epoch = self.state.global_step % (
+                    num_update_steps_per_epoch
+                )
                 steps_trained_in_current_epoch *= args.gradient_accumulation_steps
             else:
                 steps_trained_in_current_epoch = 0
@@ -419,7 +465,9 @@ class LLaVATrainer(Trainer):
             # parameter to Train when using DDP.
             self.state.trial_name = self.hp_name(self._trial)
         if trial is not None:
-            assignments = trial.assignments if self.hp_search_backend == HPSearchBackend.SIGOPT else trial
+            assignments = (
+                trial.assignments if self.hp_search_backend == HPSearchBackend.SIGOPT else trial
+            )
             self.state.trial_params = hp_params(assignments)
         else:
             self.state.trial_params = None
@@ -440,7 +488,7 @@ class LLaVATrainer(Trainer):
         self.control = self.callback_handler.on_train_begin(args, self.state, self.control)
 
         # Skip the first epochs_trained epochs to get the random state of the dataloader at the right point.
-        
+
         if not args.ignore_data_skip:
             for epoch in range(epochs_trained):
                 for _ in train_dataloader:
@@ -461,7 +509,11 @@ class LLaVATrainer(Trainer):
             )
             self.control = self.callback_handler.on_epoch_begin(args, self.state, self.control)
 
-            if epoch == epochs_trained and resume_from_checkpoint is not None and steps_trained_in_current_epoch == 0:
+            if (
+                epoch == epochs_trained
+                and resume_from_checkpoint is not None
+                and steps_trained_in_current_epoch == 0
+            ):
                 self._load_rng_state(resume_from_checkpoint)
 
             rng_to_sync = False
@@ -493,11 +545,13 @@ class LLaVATrainer(Trainer):
                     steps_trained_progress_bar = None
 
                 if step % args.gradient_accumulation_steps == 0:
-                    self.control = self.callback_handler.on_step_begin(args, self.state, self.control)
+                    self.control = self.callback_handler.on_step_begin(
+                        args, self.state, self.control
+                    )
 
                 with self.accelerator.accumulate(model):
                     loss_dict = self.training_step(model, inputs)
-                    tr_loss_step = loss_dict['loss']
+                    tr_loss_step = loss_dict["loss"]
                 if (
                     args.logging_nan_inf_filter
                     and not is_torch_tpu_available()
@@ -511,7 +565,8 @@ class LLaVATrainer(Trainer):
                 self.current_flos += float(self.floating_point_ops(inputs))
 
                 is_last_step_and_steps_less_than_grad_acc = (
-                    steps_in_epoch <= args.gradient_accumulation_steps and (step + 1) == steps_in_epoch
+                    steps_in_epoch <= args.gradient_accumulation_steps
+                    and (step + 1) == steps_in_epoch
                 )
 
                 if (
@@ -580,7 +635,9 @@ class LLaVATrainer(Trainer):
 
                     if optimizer_was_run:
                         # Delay optimizer scheduling until metrics are generated
-                        if not isinstance(self.lr_scheduler, torch.optim.lr_scheduler.ReduceLROnPlateau):
+                        if not isinstance(
+                            self.lr_scheduler, torch.optim.lr_scheduler.ReduceLROnPlateau
+                        ):
                             self.lr_scheduler.step()
 
                     model.zero_grad()
@@ -588,9 +645,13 @@ class LLaVATrainer(Trainer):
                     self.state.epoch = epoch + (step + 1 + steps_skipped) / steps_in_epoch
                     self.control = self.callback_handler.on_step_end(args, self.state, self.control)
 
-                    self._maybe_log_save_evaluate(loss_dict, model, trial, epoch, ignore_keys_for_eval)
+                    self._maybe_log_save_evaluate(
+                        loss_dict, model, trial, epoch, ignore_keys_for_eval
+                    )
                 else:
-                    self.control = self.callback_handler.on_substep_end(args, self.state, self.control)
+                    self.control = self.callback_handler.on_substep_end(
+                        args, self.state, self.control
+                    )
 
                 if self.control.should_epoch_stop or self.control.should_training_stop:
                     break
@@ -622,7 +683,9 @@ class LLaVATrainer(Trainer):
             # Clean the state at the end of training
             delattr(self, "_past")
 
-        logger.info("\n\nTraining completed. Do not forget to share your model on huggingface.co/models =)\n\n")
+        logger.info(
+            "\n\nTraining completed. Do not forget to share your model on huggingface.co/models =)\n\n"
+        )
         if args.load_best_model_at_end and self.state.best_model_checkpoint is not None:
             # Wait for everyone to get here so we are sur the model has been saved by process 0.
             if is_torch_tpu_available():
@@ -638,7 +701,9 @@ class LLaVATrainer(Trainer):
         self._total_loss_scalar += tr_loss.item()
         train_loss = self._total_loss_scalar / self.state.global_step
 
-        metrics = speed_metrics("train", start_time, num_samples=num_train_samples, num_steps=self.state.max_steps)
+        metrics = speed_metrics(
+            "train", start_time, num_samples=num_train_samples, num_steps=self.state.max_steps
+        )
         self.store_flos()
         metrics["total_flos"] = self.state.total_flos
         metrics["train_loss"] = train_loss
@@ -653,18 +718,25 @@ class LLaVATrainer(Trainer):
         checkpoints_sorted = self._sorted_checkpoints(use_mtime=False, output_dir=run_dir)
 
         # Delete the last checkpoint when save_total_limit=1 if it's different from the best checkpoint and process allowed to save.
-        if self.args.should_save and self.state.best_model_checkpoint is not None and self.args.save_total_limit == 1:
+        if (
+            self.args.should_save
+            and self.state.best_model_checkpoint is not None
+            and self.args.save_total_limit == 1
+        ):
             for checkpoint in checkpoints_sorted:
                 if checkpoint != self.state.best_model_checkpoint:
-                    logger.info(f"Deleting older checkpoint [{checkpoint}] due to args.save_total_limit")
+                    logger.info(
+                        f"Deleting older checkpoint [{checkpoint}] due to args.save_total_limit"
+                    )
                     shutil.rmtree(checkpoint)
 
         self.control = self.callback_handler.on_train_end(args, self.state, self.control)
 
         return TrainOutput(self.state.global_step, train_loss, metrics)
 
-    
-    def training_step(self, model: nn.Module, inputs: Dict[str, Union[torch.Tensor, Any]]) -> torch.Tensor:
+    def training_step(
+        self, model: nn.Module, inputs: Dict[str, Union[torch.Tensor, Any]]
+    ) -> torch.Tensor:
         """
         Perform a training step on a batch of inputs.
 
@@ -689,10 +761,10 @@ class LLaVATrainer(Trainer):
             loss_mb = smp_forward_backward(model, inputs, self.args.gradient_accumulation_steps)
             return loss_mb.reduce_mean().detach().to(self.args.device)
 
-        with self.compute_loss_context_manager():   
+        with self.compute_loss_context_manager():
             # import ipdb;ipdb.set_trace()
             loss, outputs = self.compute_loss(model, inputs, return_outputs=True)
-        
+
         if self.args.n_gpu > 1:
             loss = loss.mean()  # mean() to average on multi-gpu parallel training
 
@@ -705,11 +777,15 @@ class LLaVATrainer(Trainer):
             self.accelerator.backward(loss)
         # multi loss log
         loss_dict = {}
-        loss = loss.mean().detach() # / self.args.gradient_accumulation_steps 
-        loss_dict['loss'] = loss
+        loss = loss.mean().detach()  # / self.args.gradient_accumulation_steps
+        loss_dict["loss"] = loss
+        # 记忆门控监测：随 loss 一起进入日志/wandb。必须 clone()——
+        # _maybe_log_save_evaluate 会对 loss_dict 里的张量做原地清零，直接 detach 会把 gate 参数清成 0
+        core = model.module if (not hasattr(model, "memory_module") and hasattr(model, "module")) else model
+        if hasattr(core, "memory_module"):
+            loss_dict["gate"] = core.memory_module.gate.detach().clone()
         return loss_dict
 
-    
     def _maybe_log_save_evaluate(self, loss_dict, model, trial, epoch, ignore_keys_for_eval):
         if self.control.should_log:
             if is_torch_tpu_available():
@@ -717,22 +793,27 @@ class LLaVATrainer(Trainer):
 
             logs: Dict[str, float] = {}
             loss_dict_scalar = {}
-            
+
             # all_gather + mean() to get average loss over all processes
             for named_loss, tr_loss in loss_dict.items():
                 tr_loss_scalar = self._nested_gather(tr_loss).mean().item()
                 loss_dict_scalar[named_loss] = tr_loss_scalar
-                
+
             # reset tr_loss to zero
             for tr_loss in loss_dict.values():
                 tr_loss -= tr_loss
 
             for named_loss, tr_loss_scalar in loss_dict_scalar.items():
-                logs[named_loss] = round(tr_loss_scalar / (self.state.global_step - self._globalstep_last_logged), 4)
-            
+                if named_loss == "gate":
+                    logs[named_loss] = round(tr_loss_scalar, 6)  # gate 是瞬时仪表值，不做步数平均
+                else:
+                    logs[named_loss] = round(
+                        tr_loss_scalar / (self.state.global_step - self._globalstep_last_logged), 4
+                    )
+
             logs["learning_rate"] = self._get_learning_rate()
 
-            self._total_loss_scalar += tr_loss_scalar
+            self._total_loss_scalar += loss_dict_scalar.get("loss", tr_loss_scalar)
             self._globalstep_last_logged = self.state.global_step
             self.store_flos()
 
@@ -764,7 +845,6 @@ class LLaVATrainer(Trainer):
             self._save_checkpoint(model, trial, metrics=metrics)
             self.control = self.callback_handler.on_save(self.args, self.state, self.control)
 
-
     def _get_train_sampler(self) -> Optional[torch.utils.data.Sampler]:
         if self.train_dataset is None or not has_length(self.train_dataset):
             return None
@@ -773,12 +853,23 @@ class LLaVATrainer(Trainer):
             lengths = self.train_dataset.modality_lengths
             return LengthGroupedSampler(
                 self.args.train_batch_size,
-                world_size=self.args.world_size, # * self.args.gradient_accumulation_steps, # Keep raw setting
+                world_size=self.args.world_size,  # * self.args.gradient_accumulation_steps, # Keep raw setting
                 lengths=lengths,
                 group_by_modality=True,
             )
         else:
             return super()._get_train_sampler()
+
+    def get_train_dataloader(self):
+        if getattr(self.args, "group_by_episode", False):
+            return DataLoader(
+                self.train_dataset,
+                batch_size=1,
+                shuffle=False,
+                collate_fn=self.data_collator,
+                num_workers=self.args.dataloader_num_workers,
+            )
+        return super().get_train_dataloader()
 
     def create_optimizer(self):
         """
@@ -796,8 +887,8 @@ class LLaVATrainer(Trainer):
 
         if self.args.lr_multi is not None:
             lr_multi_dict = {}
-            for _dict in self.args.lr_multi.split('\\'):
-                _key_val = _dict.split(':')
+            for _dict in self.args.lr_multi.split("\\"):
+                _key_val = _dict.split(":")
                 lr_multi_dict[_key_val[0]] = float(_key_val[1])
 
         if self.optimizer is None:
@@ -807,24 +898,40 @@ class LLaVATrainer(Trainer):
                 optimizer_grouped_parameters = [
                     {
                         "params": [
-                            p for n, p in opt_model.named_parameters() if (n in decay_parameters and p.requires_grad and not any([_key in n for _key in lr_multi_dict.keys()]))
+                            p
+                            for n, p in opt_model.named_parameters()
+                            if (
+                                n in decay_parameters
+                                and p.requires_grad
+                                and not any([_key in n for _key in lr_multi_dict.keys()])
+                            )
                         ],
                         "weight_decay": self.args.weight_decay,
                     },
                     {
                         "params": [
-                            p for n, p in opt_model.named_parameters() if (n not in decay_parameters and p.requires_grad and not any([_key in n for _key in lr_multi_dict.keys()]))
+                            p
+                            for n, p in opt_model.named_parameters()
+                            if (
+                                n not in decay_parameters
+                                and p.requires_grad
+                                and not any([_key in n for _key in lr_multi_dict.keys()])
+                            )
                         ],
                         "weight_decay": 0.0,
                     },
                 ]
                 for _key in lr_multi_dict:
                     _key_decay = [
-                            p for n, p in opt_model.named_parameters() if (n in decay_parameters and p.requires_grad and _key in n)
-                        ]
+                        p
+                        for n, p in opt_model.named_parameters()
+                        if (n in decay_parameters and p.requires_grad and _key in n)
+                    ]
                     _key_no_decay = [
-                            p for n, p in opt_model.named_parameters() if (n not in decay_parameters and p.requires_grad and _key in n)
-                        ]
+                        p
+                        for n, p in opt_model.named_parameters()
+                        if (n not in decay_parameters and p.requires_grad and _key in n)
+                    ]
                     if len(_key_decay) > 0:
                         optimizer_grouped_parameters.append(
                             {
@@ -841,18 +948,22 @@ class LLaVATrainer(Trainer):
                                 "weight_decay": 0.0,
                             },
                         )
-                
+
             else:
                 optimizer_grouped_parameters = [
                     {
                         "params": [
-                            p for n, p in opt_model.named_parameters() if (n in decay_parameters and p.requires_grad)
+                            p
+                            for n, p in opt_model.named_parameters()
+                            if (n in decay_parameters and p.requires_grad)
                         ],
                         "weight_decay": self.args.weight_decay,
                     },
                     {
                         "params": [
-                            p for n, p in opt_model.named_parameters() if (n not in decay_parameters and p.requires_grad)
+                            p
+                            for n, p in opt_model.named_parameters()
+                            if (n not in decay_parameters and p.requires_grad)
                         ],
                         "weight_decay": 0.0,
                     },
@@ -876,7 +987,9 @@ class LLaVATrainer(Trainer):
                     skipped = 0
                     for module in opt_model.modules():
                         if isinstance(module, nn.Embedding):
-                            skipped += sum({p.data_ptr(): p.numel() for p in module.parameters()}.values())
+                            skipped += sum(
+                                {p.data_ptr(): p.numel() for p in module.parameters()}.values()
+                            )
                             logger.info(f"skipped {module}: {skipped/2**20}M params")
                             manager.register_module_override(module, "weight", {"optim_bits": 32})
                             logger.debug(f"bitsandbytes: will optimize {module} in fp32")
@@ -885,28 +998,31 @@ class LLaVATrainer(Trainer):
         return self.optimizer
 
     def _save_checkpoint(self, model, trial, metrics=None):
-        if getattr(self.args, 'tune_mm_mlp_adapter', False):
+        if getattr(self.args, "tune_mm_mlp_adapter", False):
             from transformers.trainer_utils import PREFIX_CHECKPOINT_DIR
+
             checkpoint_folder = f"{PREFIX_CHECKPOINT_DIR}-{self.state.global_step}"
 
             run_dir = self._get_output_dir(trial=trial)
             output_dir = os.path.join(run_dir, checkpoint_folder)
 
             # Only save Adapter
-            keys_to_match = ['mm_projector', 'vision_resampler', 'vlm_att']
+            keys_to_match = ["mm_projector", "vision_resampler", "vlm_att"]
             if getattr(self.args, "use_im_start_end", False):
-                keys_to_match.extend(['embed_tokens', 'embed_in'])
+                keys_to_match.extend(["embed_tokens", "embed_in"])
 
-            weight_to_save = get_mm_adapter_state_maybe_zero_3(self.model.named_parameters(), keys_to_match)
+            weight_to_save = get_mm_adapter_state_maybe_zero_3(
+                self.model.named_parameters(), keys_to_match
+            )
 
             if self.args.local_rank == 0 or self.args.local_rank == -1:
                 self.model.config.save_pretrained(output_dir)
-                torch.save(weight_to_save, os.path.join(output_dir, f'mm_projector.bin'))
+                torch.save(weight_to_save, os.path.join(output_dir, f"mm_projector.bin"))
         else:
             super(LLaVATrainer, self)._save_checkpoint(model, trial, metrics)
 
     def _save(self, output_dir: Optional[str] = None, state_dict=None):
-        if getattr(self.args, 'tune_mm_mlp_adapter', False):
+        if getattr(self.args, "tune_mm_mlp_adapter", False):
             pass
         else:
             super(LLaVATrainer, self)._save(output_dir, state_dict)

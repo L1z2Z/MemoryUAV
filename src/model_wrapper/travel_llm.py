@@ -4,6 +4,7 @@ from src.model_wrapper.base_model import BaseModelWrapper
 from src.model_wrapper.utils.travel_util import *
 from src.vlnce_src.dino_monitor_online import DinoMonitor
 
+
 class TravelModelWrapper(BaseModelWrapper):
     def __init__(self, model_args, data_args):
         self.tokenizer, self.model, self.image_processor = load_model(model_args)
@@ -46,14 +47,22 @@ class TravelModelWrapper(BaseModelWrapper):
                 add_special_tokens=True,
             )
 
-            tokenized_units.append({
-                "input_ids": enc["input_ids"].to(self.model.device),
-                "attention_mask": enc["attention_mask"].to(self.model.device),
-            })
+            tokenized_units.append(
+                {
+                    "input_ids": enc["input_ids"].to(self.model.device),
+                    "attention_mask": enc["attention_mask"].to(self.model.device),
+                }
+            )
 
         return tokenized_units
 
-    def prepare_inputs(self, episodes, target_positions, instructions_units: Optional[list[list[str]]] = None, assist_notices=None):
+    def prepare_inputs(
+        self,
+        episodes,
+        target_positions,
+        instructions_units: Optional[list[list[str]]] = None,
+        assist_notices=None,
+    ):
         """
         episodes: [[{}, ..., {}], [{}, ..., {}]] (batch_size = 2)
         episodes[0][0].keys() = dict_keys(['sensors', 'instruction', 'trajectory_dir', 'teacher_action', 'rgb', 'depth', 'rgb_record', 'depth_record'])
@@ -70,7 +79,7 @@ class TravelModelWrapper(BaseModelWrapper):
                 data_args=self.data_args,
                 target_point=target_positions[i],
                 instruction_units=instructions_units[i] if instructions_units is not None else None,
-                assist_notice=assist_notices[i] if assist_notices is not None else None
+                assist_notice=assist_notices[i] if assist_notices is not None else None,
             )
             inputs.append(input_item)
             rot_to_targets.append(rot_to_target)
@@ -79,18 +88,29 @@ class TravelModelWrapper(BaseModelWrapper):
         batch.keys() = dict_keys(['input_ids', 'labels', 'attention_mask', 'images', 'prompts', 'historys', 'orientations', 'instructions_units'])
         """
         # import pdb; pdb.set_trace() # 检查 batch 内容，prompts 和 instructions_units 是不是文本形式
-        inputs_device = {k: v.to(self.model.device) for k, v in batch.items() 
-            if 'prompts' not in k and 'instructions_units' not in k and 'images' not in k and 'historys' not in k}
-        inputs_device['prompts'] = [item for item in batch['prompts']]
-        inputs_device['instructions_units'] = self._tokenize_instruction_units(
-            batch['instructions_units']
+        inputs_device = {
+            k: v.to(self.model.device)
+            for k, v in batch.items()
+            if "prompts" not in k
+            and "instructions_units" not in k
+            and "images" not in k
+            and "historys" not in k
+        }
+        inputs_device["prompts"] = [item for item in batch["prompts"]]
+        inputs_device["instructions_units"] = self._tokenize_instruction_units(
+            batch["instructions_units"]
         )
-        inputs_device['reset_memory'] = (len(episodes[0]) == 1)
-        inputs_device['images'] = [item.to(self.model.device) for item in batch['images']]
-        inputs_device['historys'] = [item.to(device=self.model.device, dtype=self.model.dtype) for item in batch['historys']]
-        inputs_device['orientations'] = inputs_device['orientations'].to(dtype=self.model.dtype)
-        inputs_device['return_waypoints'] = True
-        inputs_device['use_cache'] = False
+        inputs_device["slot_ids"] = torch.arange(len(episodes)).to(self.model.device)
+        inputs_device["slot_starts"] = torch.tensor(
+            [len(ep) == 1 for ep in episodes], dtype=torch.bool
+        ).to(self.model.device)
+        inputs_device["images"] = [item.to(self.model.device) for item in batch["images"]]
+        inputs_device["historys"] = [
+            item.to(device=self.model.device, dtype=self.model.dtype) for item in batch["historys"]
+        ]
+        inputs_device["orientations"] = inputs_device["orientations"].to(dtype=self.model.dtype)
+        inputs_device["return_waypoints"] = True
+        inputs_device["use_cache"] = False
         """
         inputs_device.keys() = dict_keys(['input_ids', 'labels', 'attention_mask', 'orientations', 'prompts', 'images', 'historys', 'return_waypoints', 'use_cache'])
         """
@@ -116,7 +136,11 @@ class TravelModelWrapper(BaseModelWrapper):
                 or not np.isfinite(direction_norm)
                 or direction_norm < 1e-6
             ):
-                print("[nan_guard] invalid LLM waypoint, use fallback local target:", waypoint, flush=True)
+                print(
+                    "[nan_guard] invalid LLM waypoint, use fallback local target:",
+                    waypoint,
+                    flush=True,
+                )
                 waypoint_new = np.array([2.0, 0.0, 0.0], dtype=np.float32)
             else:
                 waypoint_new = direction / (1e-6 + direction_norm) * scale
@@ -127,10 +151,7 @@ class TravelModelWrapper(BaseModelWrapper):
 
     def run_traj_model(self, episodes, waypoints_llm_new, rot_to_targets):
         inputs = prepare_data_to_traj_model(
-            episodes,
-            waypoints_llm_new,
-            self.image_processor,
-            rot_to_targets
+            episodes, waypoints_llm_new, self.image_processor, rot_to_targets
         )
 
         if not torch.isfinite(inputs["target"]).all():
@@ -148,16 +169,16 @@ class TravelModelWrapper(BaseModelWrapper):
             print("[nan_check] transform_to_world output has NaN/Inf", flush=True)
 
         return refined_waypoints
-    
+
     def eval(self):
         self.model.eval()
         self.traj_model.eval()
-        
+
     def run(self, inputs, episodes, rot_to_targets):
         waypoints_llm_new = self.run_llm_model(inputs)
         refined_waypoints = self.run_traj_model(episodes, waypoints_llm_new, rot_to_targets)
         return refined_waypoints
-    
+
     def predict_done(self, episodes, object_infos):
         prediction_dones = []
         if self.dino_moinitor is None:
@@ -166,6 +187,3 @@ class TravelModelWrapper(BaseModelWrapper):
             prediction_done = self.dino_moinitor.get_dino_results(episodes[i], object_infos[i])
             prediction_dones.append(prediction_done)
         return prediction_dones
-        
-
-    

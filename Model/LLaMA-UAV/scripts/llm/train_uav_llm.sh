@@ -9,16 +9,19 @@ deepspeed \
     $model_dir/llamavid/train/train_uav/train_uav_notice.py \
     --data_path $root_dir/data/uav_dataset/trainset.json \
     --dataset_path /data6/shared/TravelUAV/ \
-    --output_dir $model_dir/work_dirs/llama-vid-7b-pretrain-224-uav-full-data-lora32-reproduce \
+    --output_dir /data2/shared/xrf/TravelUAV/workdirs/every_frame_waypoint_feat--TravelUAV--memory_module \
     --deepspeed $model_dir/scripts/zero2.json \
-    --model_name_or_path $model_dir/model_zoo/vicuna-7b-v1.5/ \
+    --model_name_or_path $model_dir/work_dirs/llama-uav-lora32-merged \
     --version imgsp_uav \
+    --freeze_backbone True\
     --is_multimodal True \
     --vision_tower $model_dir/model_zoo/LAVIS/eva_vit_g.pth \
     --image_processor $model_dir/llamavid/processor/clip-patch14-224 \
     --mm_projector_type mlp2x_gelu \
-    --tune_mm_mlp_adapter True \
-    --tune_waypoint_predictor True \
+    --tune_mm_mlp_adapter False \
+    --tune_waypoint_predictor False \
+    --tune_memory_module True \
+    --group_by_episode True \
     --mm_vision_select_layer -2 \
     --mm_use_im_start_end False \
     --mm_use_im_patch_token False \
@@ -34,9 +37,10 @@ deepspeed \
     --gradient_accumulation_steps 2 \
     --evaluation_strategy "no" \
     --save_strategy "steps" \
-    --save_steps 1111 \
+    --save_steps 1600 \
     --save_total_limit 1 \
-    --learning_rate 5e-4 \
+    --learning_rate 5e-5 \
+    --lr_multi "memory_module:2.0" \
     --weight_decay 0. \
     --warmup_ratio 0.03 \
     --lr_scheduler_type "cosine" \
@@ -47,7 +51,7 @@ deepspeed \
     --dataloader_num_workers 4 \
     --lazy_preprocess True \
     --report_to wandb \
-    --lora_enable True \
+    --lora_enable False \
     --lora_r 64 \
     --lora_alpha 16 \
     --lora_dropout 0.05 \
