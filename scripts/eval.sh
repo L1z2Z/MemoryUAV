@@ -16,9 +16,8 @@ CUDA_VISIBLE_DEVICES=0 python -u $root_dir/src/vlnce_src/eval.py \
     --use_gt True \
     --maxWaypoints 200 \
     --dataset_path /data6/shared/TravelUAV \
-    --eval_save_path /home/hhl/TravelUAV/TravelUAV/eval_results_6.7_uav \
-    --model_path $model_dir/work_dirs/llama-vid-7b-pretrain-224-uav-full-data-lora32-reproduce \
-    --model_base $model_dir/model_zoo/vicuna-7b-v1.5 \
+    --eval_save_path /data2/shared/xrf/TravelUAV/eval_results/every_frame_waypoint_feat--TravelUAV--memory_module \
+    --model_path /data2/shared/xrf/TravelUAV/workdirs/every_frame_waypoint_feat--TravelUAV--memory_module \
     --vision_tower $model_dir/model_zoo/LAVIS/eva_vit_g.pth \
     --image_processor $model_dir/llamavid/processor/clip-patch14-224 \
     --traj_model_path $model_dir/work_dirs/traj_predictor_bs_128_drop_0.1_lr_5e-4 \

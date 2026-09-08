@@ -42,6 +42,8 @@ def load_pretrained_model(model_path, model_base, model_name, batch_size, load_8
 
     if 'vid' or 'uav' in model_name.lower():
         # Load LLaMA-VID model
+        full_checkpoint = os.path.isfile(os.path.join(model_path, 'pytorch_model.bin.index.json')) or \
+                          os.path.isfile(os.path.join(model_path, 'pytorch_model.bin'))
         if model_base is not None:
             # this may be mm projector only
             from peft import PeftModel
@@ -52,6 +54,16 @@ def load_pretrained_model(model_path, model_base, model_name, batch_size, load_8
             model.to(torch.bfloat16)
             mm_projector_weights = torch.load(os.path.join(model_path, 'mm_projector.bin'), map_location='cpu')
             model.load_state_dict(mm_projector_weights, strict=False)
+        elif full_checkpoint:
+            # 完整权重 checkpoint（merge 工具产物 / 记忆模块训练产物）：
+            # config 与全部权重（vlm_att、waypoint head、memory_module）都已在目录内。
+            # 坑 1：必须禁用 low_cpu_mem_usage —— meta 初始化不会物化 MHA in_proj_weight 等原生
+            #       Parameter，加载后会得到未初始化内存（NaN）；教训见 tools/merge_lora_checkpoint.py
+            # 坑 2：保持 bfloat16（训练与 merge 前向验证均为 bf16），不用旧路径的 fp16
+            print('Loading full-checkpoint UAV model...')
+            tokenizer = AutoTokenizer.from_pretrained(model_path, use_fast=False)
+            kwargs['torch_dtype'] = torch.bfloat16
+            model = LlavaLlamaAttForCausalLM.from_pretrained(model_path, **kwargs)
         else:
             tokenizer = AutoTokenizer.from_pretrained(model_path, use_fast=False)
             model = LlavaLlamaAttForCausalLM.from_pretrained(model_path, low_cpu_mem_usage=True, **kwargs)
@@ -95,7 +107,13 @@ def load_pretrained_model(model_path, model_base, model_name, batch_size, load_8
         vision_tower.to(device=device, dtype=torch.bfloat16)
         image_processor = vision_tower.image_processor
         model.config.model_path = model_path
+        # vlm_att_* 模块在 from_pretrained 之后才创建，其权重由 initialize_attention_modules
+        # 从 checkpoint 分片补载（见 llamavid_arch；vision_tower 由 load_model() 从 model_zoo
+        # 加载，与 checkpoint 内数值一致——已验证为 bf16(eva) 位级相同）
         model.get_model().initialize_attention_modules(model.config, for_eval=True)
+        if full_checkpoint:
+            # initialize_attention_modules 新建的模块默认 fp32；训练与 merge 前向验证均为 bf16，统一之
+            model.to(torch.bfloat16)
 
     if hasattr(model.config, "max_sequence_length"):
         context_len = model.config.max_sequence_length

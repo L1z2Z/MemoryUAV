@@ -49,7 +49,9 @@ def load_model(args):
             ";": tokenizer.encode(";")[1],
         }
     )
-    lora_enable = True
+    # LoRA 格式（目录里有 adapter_config.json）才走 PeftModel + bins；
+    # 完整权重 checkpoint（merge/训练产物）已包含全部权重，from_pretrained 一步到位
+    lora_enable = os.path.exists(os.path.join(model_path, "adapter_config.json"))
     if lora_enable:
         print(f"Loading LoRA weights from {model_path}")
         model = PeftModel.from_pretrained(model, model_path)

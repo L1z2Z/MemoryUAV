@@ -38,7 +38,7 @@ deepspeed \
     --evaluation_strategy "no" \
     --save_strategy "steps" \
     --save_steps 1600 \
-    --save_total_limit 1 \
+    --save_total_limit 4 \
     --learning_rate 5e-5 \
     --lr_multi "memory_module:2.0" \
     --weight_decay 0. \

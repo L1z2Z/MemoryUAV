@@ -191,7 +191,18 @@ class LLaMAVIDMetaModel:
                 )
             else:
                 model_path = set()
-                model_path.add("mm_projector.bin")
+                idx_json = os.path.join(model_idx_path, "pytorch_model.bin.index.json")
+                if os.path.isfile(idx_json):
+                    # 完整权重 checkpoint（merge 工具/记忆模块训练产物）：vlm_att 权重就在分片里，
+                    # 与训练 for_eval=False 分支同源；旧式 LoRA 目录仍走 mm_projector.bin
+                    weight_file = json.load(open(idx_json, "r"))["weight_map"]
+                    model_path = set(
+                        weight_file[_key]
+                        for _key in weight_file
+                        if any([_module in _key for _module in trainable_module])
+                    )
+                else:
+                    model_path.add("mm_projector.bin")
             att_projector_weights = {}
             for _model in model_path:
                 att_projector_weights.update(
@@ -237,7 +248,10 @@ class LLaMAVIDMetaModel:
             )
 
         if for_eval:
-            weight_type = torch.float16
+            # dtype 跟随主模型（旧 eval 流程为 fp16；完整 checkpoint 流程为 bf16）。
+            # 此前硬编码 fp16：bf16 权重经 fp16 中转时，~1e-6 量级的小值落入 fp16 的
+            # denormal 区间（正常数最小 6.1e-5）被削精度，造成位级偏差
+            weight_type = next(self.parameters()).dtype
             device_type = self.mm_projector[0].weight.device
             self.vlm_att_encoder = self.vlm_att_encoder.to(device=device_type, dtype=weight_type)
             self.vlm_att_projector = self.vlm_att_projector.to(
