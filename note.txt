@@ -1,6 +1,8 @@
 sudo modprobe -r nvidia_uvm
 sudo modprobe nvidia_uvm
 
+every_frame_waypoint_feat--TravelUAV--memory_module 训练时没有冻结 mm_projector 和 vlm_attn，可能会导致相比 baseline 掉点，后面有时间可以重训一下。
+
 /home/hhl/TravelUAV/TravelUAV/src/model_wrapper/utils/travel_util.py    里面选择是否加入 PROGRESS_LABEL_TOKEN
 
 对比将 waypoints_feat 和 hidden_states 以及 压缩后的hidden_states（ obs_feat = hidden_states[labels == OBS_LABEL_TOKEN]） 作为记忆储存的效果。

@@ -4,12 +4,12 @@
 root_dir=/home/hhl/TravelUAV/TravelUAV/ # TravelUAV directory
 model_dir=$root_dir/Model/LLaMA-UAV
 deepspeed \
-    --include localhost:0,1,2,3,4,5,6,7 \
+    --include localhost:1,2,4,5,6,7 \
     --master_port 29101 \
     $model_dir/llamavid/train/train_uav/train_uav_notice.py \
     --data_path $root_dir/data/uav_dataset/trainset.json \
     --dataset_path /data6/shared/TravelUAV/ \
-    --output_dir /data2/shared/xrf/TravelUAV/workdirs/every_frame_waypoint_feat--TravelUAV--memory_module \
+    --output_dir /data2/shared/xrf/TravelUAV/workdirs/every_frame_hidden_states--TravelUAV--memory_module \
     --deepspeed $model_dir/scripts/zero2.json \
     --model_name_or_path $model_dir/work_dirs/llama-uav-lora32-merged \
     --version imgsp_uav \
@@ -21,6 +21,8 @@ deepspeed \
     --tune_mm_mlp_adapter False \
     --tune_waypoint_predictor False \
     --tune_memory_module True \
+    --memory_type "hidden_states" \
+    --memory_mode "every_frame" \
     --group_by_episode True \
     --mm_vision_select_layer -2 \
     --mm_use_im_start_end False \

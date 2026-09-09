@@ -12,10 +12,18 @@ class MemorySmall(nn.Module):
         batch_size: int,
         embed_dim: int = 4096,
         memory_size: int = 1000,
+        align_dim: int = 256,
     ):
         """
         memory_type: "waypoint_feat", "hidden_states"
         mode: "every_frame", "key_frame"
+
+        key_frame 模式（软门控 + 单元条件化检索，方案见 ~/silly-crafting-dove.md）：
+        - 每帧都存，但带软门控权重 w = σ(scorer(obs_mean, instr_emb))，用 mp 标注做 BCE 监督
+        - 检索时注意力 logits 加偏置 β·align + γ·log(w)，align 为该帧与任一 instruction
+          unit 的对齐分（InfoNCE 辅助损失训练对齐空间）
+        - β/γ 初始化为 0：key_frame 起步行为与 every_frame 完全一致（恒等初始化）
+        - 新参数仅在 mode=="key_frame" 时创建，老 checkpoint（every_frame）加载不受影响
         """
         super(MemorySmall, self).__init__()
         self.mode = mode
@@ -32,6 +40,61 @@ class MemorySmall(nn.Module):
 
         self.gate = nn.Parameter(torch.zeros(1))
 
+        if self.mode == "key_frame":
+            self.align_dim = align_dim
+            # 对齐空间投影：记忆帧均值 / instruction unit → 共享 256 维空间
+            self.W_mem = nn.Linear(embed_dim, align_dim, bias=False)
+            self.W_unit = nn.Linear(embed_dim, align_dim, bias=False)
+            # 软门控打分器：concat(obs_mean, instr_emb) → logit
+            self.scorer = nn.Sequential(
+                nn.Linear(embed_dim * 2, 256), nn.ReLU(), nn.Linear(256, 1)
+            )
+            # 检索偏置强度 β（对齐分）、γ（门控权重），零初始化保证起步恒等
+            self.align_scale = nn.Parameter(torch.zeros(1))
+            self.w_scale = nn.Parameter(torch.zeros(1))
+            # 每槽位的门控分数（随 bank 平行增长，detach）与缓存的 unit 嵌入
+            self.bank_scores: List[Optional[torch.Tensor]] = [None] * batch_size
+            self.unit_embs: List[Optional[torch.Tensor]] = [None] * batch_size
+            self.log_eps = 1e-6
+
+    # ---------------- key_frame：单元缓存与门控 ----------------
+
+    def set_units(self, slot_ids: List[int], unit_embs: List[Optional[torch.Tensor]]) -> None:
+        """episode 开始时缓存各槽位的 instruction unit 嵌入。
+
+        unit_embs 与 batch 行对齐（forward 的 encode_instruction_units 输出 [B][n_u, D]），
+        按行号映射到 bank 槽位；无 units 的行存 None（门控/对齐自动退化为中性）。
+        """
+        assert self.mode == "key_frame"
+        for row, slot in enumerate(slot_ids):
+            emb = unit_embs[row]
+            # 空列表（该行无 units）与 None 同等对待，统一存 None
+            self.unit_embs[slot] = (
+                emb.detach() if emb is not None and len(emb) > 0 else None
+            )
+
+    def compute_gate(self, obs: torch.Tensor, slot_ids: List[int]) -> torch.Tensor:
+        """软门控 logit：σ(scorer([obs_mean; instr_emb]))。
+
+        obs: [B, N, D]（当前帧 obs hidden states，带梯度——scorer 由 BCE 训练）
+        返回 logits [B]；无 units 的槽位返回大正数（σ→1，w 中性，log w ≈ 0 不偏置检索）。
+        """
+        assert self.mode == "key_frame"
+        B = obs.shape[0]
+        logits = obs.new_full((B,), 20.0)
+        for row, slot in enumerate(slot_ids):
+            units = self.unit_embs[slot]
+            if units is None:
+                continue
+            obs_mean = obs[row].mean(dim=0)  # [D]
+            instr_emb = units.mean(dim=0)  # [D]
+            logits[row] = self.scorer(
+                torch.cat([obs_mean, instr_emb], dim=-1)
+            ).squeeze()
+        return logits
+
+    # ---------------- 存储 / 检索 ----------------
+
     def reset_memory(self, slot_ids: Optional[List[int]] = None) -> None:
         if slot_ids is not None:
             for slot_id in slot_ids:
@@ -39,53 +102,141 @@ class MemorySmall(nn.Module):
 
     def _reset_slot(self, slot_id: int) -> None:
         self.bank[slot_id] = None
+        if self.mode == "key_frame":
+            self.bank_scores[slot_id] = None
+            self.unit_embs[slot_id] = None
 
-    def store_memory(self, working_memory: torch.Tensor) -> None:
+    def store_memory(
+        self, memory: torch.Tensor, w: Optional[torch.Tensor] = None
+    ) -> None:
+        if self.memory_type == "waypoint_feat":
+            assert memory.dim() == 2, "waypoint_feat should be of shape [B, D]"
+            memory = memory.unsqueeze(1).detach()  # [B, 1, D]
+        elif self.memory_type == "hidden_states":
+            assert memory.dim() == 3, "hidden_states should be of shape [B, n, D]"
+            memory = memory.detach()  # [B, n, D]
+        else:
+            raise NotImplementedError("Not implemented for this type of memory")
+
         if self.mode == "every_frame":
-            if self.memory_type == "waypoint_feat":
-                assert working_memory.dim() == 2, "waypoint_feat should be of shape [B, D]"
-                working_memory = working_memory.unsqueeze(1).detach()  # [B, 1, D]
-            elif self.memory_type == "hidden_states":
-                assert working_memory.dim() == 3, "hidden_states should be of shape [B, N, D]"
-                working_memory = working_memory.detach()  # [B, N, D]
-            else:
-                raise NotImplementedError("Not implemented for this type of memory")
-
             for i in range(self.batch_size):
                 if self.bank[i] is None:
-                    self.bank[i] = working_memory[i : i + 1]
+                    self.bank[i] = memory[i : i + 1]
                 else:
                     self.bank[i] = torch.cat(
-                        [self.bank[i], working_memory[i : i + 1]], dim=0
-                    )  # [num_frames, 1, D] or [num_frames, N, D]
+                        [self.bank[i], memory[i : i + 1]], dim=0
+                    )  # [num_frames, 1, D] or [num_frames, n, D]
 
         elif self.mode == "key_frame":
-            if self.memory_type == "waypoint_feat":
-                assert working_memory.dim() == 2, "waypoint_feat should be of shape [B, D]"
-                working_memory = working_memory.unsqueeze(1).detach()  # [B, 1, D]
-            elif self.memory_type == "hidden_states":
-                assert working_memory.dim() == 3, "hidden_states should be of shape [B, N, D]"
-                working_memory = working_memory.detach()  # [B, N, D]
-            else:
-                raise NotImplementedError("Not implemented for this type of memory")
-
-            raise NotImplementedError("Key frame mode is not implemented yet")
+            # 软门控：每帧都存，但携带门控权重（无 w 时视为 1.0，即中性）
+            scores = (
+                w.detach().clone()
+                if w is not None
+                else memory.new_ones(self.batch_size)
+            )
+            for i in range(self.batch_size):
+                if self.bank[i] is None:
+                    self.bank[i] = memory[i : i + 1]
+                    self.bank_scores[i] = scores[i : i + 1]
+                else:
+                    self.bank[i] = torch.cat(
+                        [self.bank[i], memory[i : i + 1]], dim=0
+                    )
+                    self.bank_scores[i] = torch.cat(
+                        [self.bank_scores[i], scores[i : i + 1]], dim=0
+                    )
 
         else:
             raise NotImplementedError("Not implemented for this mode of memory")
 
+    def _frame_bias(self, slot: int) -> Optional[torch.Tensor]:
+        """key_frame 检索偏置（逐帧，[T]）：β·max_u cos(W_mem·mem_t, W_unit·unit_u) + γ·log(w_t)。
+
+        W_mem/W_unit 是当前步参数作用于 detach 的 bank 内容/unit 嵌入——投影本身可微，
+        由 waypoint loss 经偏置路径端到端训练。无 units 时对齐项为 0。
+        """
+        bank = self.bank[slot]
+        frame_mean = bank.mean(dim=1)  # [T, D]（waypoint_feat 的 N=1 时即本身）
+        units = self.unit_embs[slot]
+        bias = None
+        if units is not None:
+            mem_p = self.W_mem(frame_mean)  # [T, a]
+            unit_p = self.W_unit(units)  # [n_u, a]
+            align = F.cosine_similarity(
+                mem_p.unsqueeze(1), unit_p.unsqueeze(0), dim=-1
+            ).max(dim=1).values  # [T]
+            bias = self.align_scale * align  # β=0 时数值恒等，但梯度照常流向 β/W_*
+        logw = torch.log(self.bank_scores[slot] + self.log_eps)
+        bias = self.w_scale * logw if bias is None else bias + self.w_scale * logw
+        return bias
+
     def integrate_memory(self, working_memory: torch.Tensor) -> torch.Tensor:
-        q = working_memory.unsqueeze(1) if self.memory_type == "waypoint_feat" else working_memory
+        assert working_memory.dim() == 2, "working_memory should be of shape [B, D]"
+        q = working_memory.unsqueeze(1)
         fused_list = []
         for i in range(self.batch_size):
             if self.bank[i] is None:
                 fused_list.append(q[i : i + 1])
-            elif self.bank[i] is not None:
-                q_i = q[i : i + 1]  # [1, 1, D] or [1, N, D]
+            else:
+                q_i = q[i : i + 1]  # [1, 1, D]
                 kv = self.bank[i].reshape(
                     1, -1, q_i.size(-1)
                 )  # [1, num_frames, D] or [1, num_frames * N, D]
-                retrieved_i, _ = self.memory_attn(q_i, kv, kv)
+                attn_mask = None
+                if self.mode == "key_frame":
+                    frame_bias = self._frame_bias(i)  # [T] 或 None
+                    if frame_bias is not None:
+                        n_tokens = kv.shape[1] // frame_bias.shape[0]  # N：每帧 token 数
+                        # 逐帧偏置扩展到逐 token（float attn_mask 加性，[L=1, S]，全 head 均匀）
+                        attn_mask = (
+                            frame_bias.repeat_interleave(n_tokens)
+                            .unsqueeze(0)
+                            .to(q_i.dtype)
+                        )
+                retrieved_i, _ = self.memory_attn(q_i, kv, kv, attn_mask=attn_mask)
                 fused_list.append(q_i + self.gate * retrieved_i)
-        fused_memory = torch.cat(fused_list, dim=0)  # [B, 1, D] or [B, N, D]
-        return fused_memory.squeeze(1) if self.memory_type == "waypoint_feat" else fused_memory
+        fused_memory = torch.cat(fused_list, dim=0)  # [B, 1, D]
+        return fused_memory.squeeze(1)  # [B, D]
+
+    # ---------------- key_frame：辅助损失 ----------------
+
+    def alignment_loss(
+        self,
+        frame_mean: torch.Tensor,
+        unit_embs: List[Optional[torch.Tensor]],
+        unit_ids: List[Optional[int]],
+        tau: float = 0.1,
+    ) -> torch.Tensor:
+        """InfoNCE：当前帧（是 mp 的帧）的对齐单元应在其全部 units 中得分最高。
+
+        frame_mean: [B, D]（当前帧 obs 均值，带梯度）
+        unit_embs: [B][n_u, D]（detach）
+        unit_ids: [B] int 或 None（当前帧对应 unit 的下标；非 mp 帧为 None）
+        逐行计算（各行 n_u 不同），有效行取均值；无有效行返回 0。
+        """
+        assert self.mode == "key_frame"
+        losses = []
+        for b in range(frame_mean.shape[0]):
+            if unit_ids[b] is None or unit_embs[b] is None or unit_embs[b].shape[0] < 2:
+                continue
+            mem_p = self.W_mem(frame_mean[b : b + 1])  # [1, a]
+            unit_p = self.W_unit(unit_embs[b])  # [n_u, a]
+            logits = (mem_p @ unit_p.t()) / tau  # [1, n_u]
+            losses.append(
+                F.cross_entropy(
+                    logits,
+                    torch.tensor([unit_ids[b]], device=logits.device, dtype=torch.long),
+                )
+            )
+        if not losses:
+            return frame_mean.new_zeros(())
+        return torch.stack(losses).mean()
+
+    def gate_loss(
+        self, logits: torch.Tensor, is_mp: torch.Tensor, pos_weight: float = 20.0
+    ) -> torch.Tensor:
+        """软门控 BCE（is_mp 帧占比 ~4%，用 pos_weight 抗不平衡）。"""
+        assert self.mode == "key_frame"
+        return F.binary_cross_entropy_with_logits(
+            logits, is_mp.to(logits.dtype), pos_weight=logits.new_tensor(pos_weight)
+        )
