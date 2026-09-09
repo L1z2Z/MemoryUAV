@@ -90,7 +90,7 @@ class LlavaLlamaAttForCausalLM(LlamaUAVForCausalLM, LLaMAVIDMetaForCausalLM):
         self.angle_loss_func = CosineDirectionLoss()
         self.waypoint_loss_scale = 1.0
         self.special_token_dict = None
-        # key_frame 辅助损失权重（λ1 软门控 BCE / λ2 单元对齐 InfoNCE）
+        # key_frame 额外损失权重（λ1 软门控 BCE / λ2 单元对齐 InfoNCE）
         self.gate_loss_weight = model_args.get("gate_loss_weight", 0.5)
         self.align_loss_weight = model_args.get("align_loss_weight", 0.5)
 
@@ -195,7 +195,7 @@ class LlavaLlamaAttForCausalLM(LlamaUAVForCausalLM, LLaMAVIDMetaForCausalLM):
         slot_ids: Optional[torch.Tensor] = None,  # batch 行 → bank 槽位映射
         slot_starts: Optional[torch.Tensor] = None,  # 本步哪些行是新 episode 的第 1 帧
         is_mp: Optional[torch.Tensor] = None,  # [B] 当前帧是否 memory point（key_frame 辅助监督）
-        unit_ids: Optional[List[Optional[int]]] = None,  # [B] 当前帧对应的 unit 下标（非 mp 帧 None）
+        unit_ids: Optional[List[Optional[int]]] = None,  # [B] 当前帧对应的unit下标(非mp帧则为None)
     ) -> Union[Tuple, CausalLMOutputWithPastUAV]:
         # import pdb; pdb.set_trace()
         output_attentions = (
@@ -303,17 +303,9 @@ class LlavaLlamaAttForCausalLM(LlamaUAVForCausalLM, LLaMAVIDMetaForCausalLM):
                 self.memory_module.memory_type == "hidden_states"
                 and self.memory_module.mode == "key_frame"
             ):
-                # 布尔索引返回展平的 [B*n, D]：先确认每行 obs token 数一致，再 view 回 [B, n, D]
-                obs_counts = (labels == OBS_LABEL_TOKEN).sum(dim=1)
-                assert (
-                    int(obs_counts.min().item()) == int(obs_counts.max().item())
-                    and int(obs_counts[0].item()) > 0
-                ), f"各行 obs token 数不一致（pad 行错位？）: {obs_counts.tolist()}"
-                n_obs = int(obs_counts[0].item())
-                B = hidden_states.shape[0]
                 slot_list = slot_ids.tolist()
                 obs_hidden_states = hidden_states[labels == OBS_LABEL_TOKEN].view(
-                    B, n_obs, -1
+                    hidden_states.shape[0], -1, hidden_states.shape[-1]
                 )  # [B, n, D]
                 raw_wp = hidden_states[labels == WAYPOINT_LABEL_TOKEN]  # [B, D]
 
@@ -323,49 +315,48 @@ class LlavaLlamaAttForCausalLM(LlamaUAVForCausalLM, LLaMAVIDMetaForCausalLM):
                         self.memory_module.reset_memory(new_slots)
                         if instructions_units is not None:
                             # 新 episode：编码 instruction units 并缓存到对应槽位
-                            encoded_units = self.encode_instruction_units(
+                            encoded_instructions_units = self.encode_instruction_units(
                                 instructions_units
-                            )  # [B][n_u, D]，no_grad + detach
-                            if encoded_units is not None:
-                                self.memory_module.set_units(slot_list, encoded_units)
+                            )  # [B][num_units][D]，no_grad + detach
+                            if encoded_instructions_units is not None:
+                                self.memory_module.set_units(slot_list, encoded_instructions_units)
 
-                # 软门控 logit（无 units 的槽位自动中性，w→1）
-                gate_logits = self.memory_module.compute_gate(
-                    obs_hidden_states, slot_list
-                )
+                gate_logits = self.memory_module.compute_gate(obs_hidden_states, slot_list)  # [B]
 
                 fused_wp = self.memory_module.integrate_memory(raw_wp)
                 predicted_waypoints = self.forward_waypoint(fused_wp)
-                self.memory_module.store_memory(
-                    obs_hidden_states, torch.sigmoid(gate_logits)
-                )
+                self.memory_module.store_memory(obs_hidden_states, torch.sigmoid(gate_logits))
 
-                # 辅助损失（训练且带 mp 标签时才有；eval/老数据自动为 None）
+                # 额外损失，训练时且带 mp 标签时才有
                 if is_mp is not None:
                     units_mask = torch.tensor(
-                        [self.memory_module.unit_embs[s] is not None for s in slot_list],
+                        [
+                            self.memory_module.encoded_instructions_units[s] is not None
+                            for s in slot_list
+                        ],
                         device=gate_logits.device,
                         dtype=torch.bool,
-                    )
+                    )  # [B]
                     if units_mask.any():
                         aux_gate_loss = self.memory_module.gate_loss(
                             gate_logits[units_mask], is_mp[units_mask]
                         )
                     if unit_ids is not None:
-                        unit_embs_list = [
-                            self.memory_module.unit_embs[s] for s in slot_list
-                        ]
+                        # 注意保留行→槽位映射（当前 slot_ids 恒为 [0..B-1]，两者恰好相等）
                         aux_align_loss = self.memory_module.alignment_loss(
-                            obs_hidden_states.mean(dim=1), unit_embs_list, unit_ids
+                            obs_hidden_states.mean(dim=1),
+                            [
+                                self.memory_module.encoded_instructions_units[s]
+                                for s in slot_list
+                            ],
+                            unit_ids,
                         )
             elif (
                 self.memory_module.memory_type == "waypoint_feat"
                 and self.memory_module.mode == "key_frame"
             ):
                 # 封存：软门控/单元对齐依赖 obs 级记忆内容，key_frame 只支持 hidden_states
-                raise NotImplementedError(
-                    "key_frame mode only supports memory_type=hidden_states"
-                )
+                raise NotImplementedError("key_frame mode only supports memory_type=hidden_states")
         else:
             """----------- original module without memory ---------"""
             waypoints_feat = hidden_states[labels == WAYPOINT_LABEL_TOKEN]  # [2, 4096] [B, D]
