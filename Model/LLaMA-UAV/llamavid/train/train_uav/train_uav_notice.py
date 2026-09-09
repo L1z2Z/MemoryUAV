@@ -98,6 +98,10 @@ class ModelArguments:
     tune_mm_mlp_adapter: bool = field(default=False)
     tune_waypoint_predictor: bool = field(default=True)
     tune_memory_module: bool = field(default=False)
+    memory_type: Optional[str] = field(default=None)  # "waypoint_feat" or "hidden_states"
+    memory_mode: Optional[str] = field(default=None)  # "every_frame" or "key_frame"
+    gate_loss_weight: float = field(default=0.5)  # key_frame 软门控 BCE 权重 λ1
+    align_loss_weight: float = field(default=0.5)  # key_frame 单元对齐 InfoNCE 权重 λ2
     vision_tower: Optional[str] = field(default=None)
     image_processor: Optional[str] = field(default=None)
     mm_vision_select_layer: Optional[int] = field(default=-1)  # default to the last layer
@@ -891,6 +895,20 @@ class LazySupervisedDataset(Dataset):
         with open(json_path, "r") as f:
             sources = json.load(f)
 
+        # key_frame 辅助监督：episode 级 instruction_units.json（TravelUAV_memory 数据才有）。
+        # traj_idx 为 0-based trajectory 行号；merged_data 帧号 frame_num 为 1-based（L917 的取图逻辑）
+        units_path = os.path.join(traj_dir, "instruction_units.json")
+        units_text, is_mp, unit_id = None, 0, None
+        if os.path.exists(units_path):
+            with open(units_path, "r") as f:
+                instruction_units = json.load(f)
+            units_text = [u["environment"] for u in instruction_units]
+            traj_row = frame_num - 1
+            for uid, u in enumerate(instruction_units):
+                if u.get("traj_idx") == traj_row:
+                    is_mp, unit_id = 1, uid
+                    break
+
         if isinstance(i, int):
             sources = [sources]
         ori_sources = copy.deepcopy(sources)
@@ -1077,6 +1095,10 @@ class LazySupervisedDataset(Dataset):
             data_dict["frame_num"] = torch.tensor(frame_num).view(
                 -1
             )  # 流式训练：frame==1 → 该槽位换新 episode
+            if units_text is not None:
+                data_dict["is_mp"] = torch.tensor(float(is_mp)).view(-1)
+                data_dict["unit_id"] = unit_id  # int 或 None（非 mp 帧）
+                data_dict["units_text"] = units_text  # List[str]（unit['environment']）
 
         elif "start_frame" in ori_sources[0]:
             data_dict["image"] = image
@@ -1212,7 +1234,35 @@ class DataCollatorForSupervisedDataset(object):
                 [int(instance["frame_num"]) == 1 for instance in instances]
             )
 
+        # ---- key_frame 辅助监督（instruction_units 存在时；老数据无这些字段自动跳过） ----
+        if "units_text" in instances[0] and instances[0]["units_text"] is not None:
+            batch["is_mp"] = torch.tensor(
+                [float(instance["is_mp"]) for instance in instances]
+            )
+            batch["unit_ids"] = [instance["unit_id"] for instance in instances]
+            batch["instructions_units"] = self._tokenize_units(
+                [instance["units_text"] for instance in instances]
+            )
+
         return batch
+
+    def _tokenize_units(self, units_texts):
+        """各行 unit 文本 → {input_ids/attention_mask: [n_u, ≤32]}（与 eval 侧
+        travel_llm._tokenize_instruction_units 同规格，供 encode_instruction_units 消费）。"""
+        encoded = []
+        for texts in units_texts:
+            if texts is None:
+                encoded.append(None)
+                continue
+            enc = self.tokenizer(
+                texts,
+                return_tensors="pt",
+                padding="max_length",
+                truncation=True,
+                max_length=32,
+            )
+            encoded.append({"input_ids": enc.input_ids, "attention_mask": enc.attention_mask})
+        return encoded
 
 
 @dataclass
@@ -1352,6 +1402,10 @@ def train():
         model_args.model_name_or_path,
         use_angle_and_norm_loss=model_args.use_angle_and_norm_loss,
         batch_size=training_args.per_device_train_batch_size,
+        memory_type=model_args.memory_type,
+        memory_mode=model_args.memory_mode,
+        gate_loss_weight=model_args.gate_loss_weight,
+        align_loss_weight=model_args.align_loss_weight,
         config=config,
         cache_dir=training_args.cache_dir,
         **bnb_model_from_pretrained_args,
@@ -1510,6 +1564,16 @@ def train():
     # all the attention modules require grad
     model.get_model().initialize_attention_modules(model_args)
 
+    if model_args.freeze_backbone and not model_args.tune_mm_mlp_adapter:
+        # 上面的 initialize_vision_modules / initialize_attention_modules 会把 mm_projector
+        # 和 vlm_att projector 重新置为 requires_grad=True（LoRA 时代的遗留，共 ~31.4M 参数
+        # 在 freeze 配置下被无声解冻）。这里按 freeze 配置收回，只保留 memory_module 可训练。
+        for p in model.get_model().mm_projector.parameters():
+            p.requires_grad = False
+        for name, p in model.get_model().named_parameters():
+            if "vlm_att" in name:
+                p.requires_grad = False
+
     if training_args.bits in [4, 8]:
         from peft.tuners.lora import LoraLayer
 
@@ -1549,7 +1613,9 @@ def train():
     else:
         trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
         total = sum(p.numel() for p in model.parameters())
-        print(f"trainable params: {trainable:,} || all params: {total:,} || trainable%: {100 * trainable / total:.4f}")
+        print(
+            f"trainable params: {trainable:,} || all params: {total:,} || trainable%: {100 * trainable / total:.4f}"
+        )
     trainer = LLaVATrainer(model=model, tokenizer=tokenizer, args=training_args, **data_module)
     if list(pathlib.Path(training_args.output_dir).glob("checkpoint-*")):
         trainer.train(resume_from_checkpoint=True)

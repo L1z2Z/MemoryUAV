@@ -29,7 +29,7 @@ from llamavid.model.language_model.llama_uav import (
     CausalLMOutputWithPastUAVMulLoss,
 )
 
-from llamavid.constants import WAYPOINT_LABEL_TOKEN
+from llamavid.constants import WAYPOINT_LABEL_TOKEN, OBS_LABEL_TOKEN
 
 # from llamavid.model.memory.memory_module import MemoryModule
 from llamavid.model.memory.memory_small import MemorySmall
@@ -90,12 +90,20 @@ class LlavaLlamaAttForCausalLM(LlamaUAVForCausalLM, LLaMAVIDMetaForCausalLM):
         self.angle_loss_func = CosineDirectionLoss()
         self.waypoint_loss_scale = 1.0
         self.special_token_dict = None
+
+        # 训练侧：from_pretrained 传 kwarg 优先；eval 侧：从 checkpoint config 恢复
+        # （老 checkpoint config 无此字段 → 默认 waypoint_feat，走原分支，行为不变）
+        memory_type = model_args.get("memory_type") or getattr(
+            config, "memory_type", "waypoint_feat"
+        )
+        memory_mode = model_args.get("memory_mode") or getattr(config, "memory_mode", "every_frame")
+        config.memory_type = memory_type  # 写回 config，随 checkpoint 落盘供 eval 重建
+        config.memory_mode = memory_mode
         self.memory_module = MemorySmall(
-            memory_type="waypoint_feat",
-            mode="every_frame",
+            memory_type=memory_type,
+            mode=memory_mode,
             batch_size=self.batch_size,
         )
-        # self.memory_module = MemoryModule(batch_size=self.batch_size)
 
         # Initialize weights and apply final processing
         self.post_init()
@@ -113,7 +121,9 @@ class LlavaLlamaAttForCausalLM(LlamaUAVForCausalLM, LLaMAVIDMetaForCausalLM):
         return predicted_waypoints
 
     @torch.no_grad()
-    def encode_instruction_units(self, instructions_units):
+    def encode_instruction_units(
+        self, instructions_units: Optional[List[dict]]
+    ) -> Optional[List[List[torch.Tensor]]]:
         """
         Convert tokenized instruction units into 4096-d hidden tensors.
 
@@ -182,6 +192,9 @@ class LlavaLlamaAttForCausalLM(LlamaUAVForCausalLM, LLaMAVIDMetaForCausalLM):
         slot_ids: Optional[torch.Tensor] = None,  # batch 行 → bank 槽位映射
         slot_starts: Optional[torch.Tensor] = None,  # 本步哪些行是新 episode 的第 1 帧
     ) -> Union[Tuple, CausalLMOutputWithPastUAV]:
+        print(
+            f"memory_type: {self.memory_module.memory_type}, memory_mode: {self.memory_module.mode}"
+        )
         # import pdb; pdb.set_trace()
         output_attentions = (
             output_attentions if output_attentions is not None else self.config.output_attentions
@@ -249,18 +262,49 @@ class LlavaLlamaAttForCausalLM(LlamaUAVForCausalLM, LLaMAVIDMetaForCausalLM):
         # pdb.set_trace()
         hidden_states = outputs[0]  # [2, 299, 4096] [B, N, D]
         if slot_ids is not None:
-            """----------- memory (统一路径：流式训练与 eval 共用) ---------"""
-            raw_wp = hidden_states[labels == WAYPOINT_LABEL_TOKEN]  # [B, D]
-            if slot_starts is not None:
-                new_slots = slot_ids[slot_starts].tolist()  # 本步新 ep 顶入的槽位
-                if new_slots:
-                    self.memory_module.reset_memory(new_slots)  # 只清这些槽
-            fused_wp = self.memory_module.integrate_memory(raw_wp)
-            predicted_waypoints = self.forward_waypoint(fused_wp)
-            self.memory_module.store_memory(raw_wp)
-            """----------------------------------------------------------------"""
+            if (
+                self.memory_module.memory_type == "waypoint_feat"
+                and self.memory_module.mode == "every_frame"
+            ):
+                raw_wp = hidden_states[labels == WAYPOINT_LABEL_TOKEN]  # [B, D]
+                if slot_starts is not None:
+                    new_slots = slot_ids[slot_starts].tolist()  # 本步新 ep 顶入的槽位
+                    if new_slots:
+                        self.memory_module.reset_memory(new_slots)  # 只清这些槽
+                fused_wp = self.memory_module.integrate_memory(raw_wp)
+                predicted_waypoints = self.forward_waypoint(fused_wp)
+                self.memory_module.store_memory(raw_wp)
+            elif (
+                self.memory_module.memory_type == "hidden_states"
+                and self.memory_module.mode == "every_frame"
+            ):
+                # 布尔索引返回展平的 [B*n, D]：先确认每行 obs token 数一致，再 view 回 [B, n, D]
+                obs_counts = (labels == OBS_LABEL_TOKEN).sum(dim=1)
+                assert (
+                    int(obs_counts.min().item()) == int(obs_counts.max().item())
+                    and int(obs_counts[0].item()) > 0
+                ), f"各行 obs token 数不一致（pad 行错位？）: {obs_counts.tolist()}"
+                n_obs = int(obs_counts[0].item())
+                obs_hidden_states = hidden_states[labels == OBS_LABEL_TOKEN].view(
+                    hidden_states.shape[0], n_obs, -1
+                )  # [B, n, D]
+                raw_wp = hidden_states[labels == WAYPOINT_LABEL_TOKEN]  # [B, D]
+                if slot_starts is not None:
+                    new_slots = slot_ids[slot_starts].tolist()
+                    if new_slots:
+                        self.memory_module.reset_memory(new_slots)
+                fused_wp = self.memory_module.integrate_memory(raw_wp)
+                predicted_waypoints = self.forward_waypoint(fused_wp)
+                self.memory_module.store_memory(obs_hidden_states)
+            elif (
+                self.memory_module.memory_type == "hidden_states"
+                and self.memory_module.mode == "key_frame"
+            ):
+                raise NotImplementedError(
+                    "not implemented for hidden_states + key_frame mode yet, please use every_frame mode"
+                )
         else:
-            """----------- original module（无记忆，旧行为） ---------"""
+            """----------- original module without memory ---------"""
             waypoints_feat = hidden_states[labels == WAYPOINT_LABEL_TOKEN]  # [2, 4096] [B, D]
             predicted_waypoints = self.forward_waypoint(waypoints_feat)
             """----------------------------------------------------------"""

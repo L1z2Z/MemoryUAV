@@ -784,6 +784,10 @@ class LLaVATrainer(Trainer):
         core = model.module if (not hasattr(model, "memory_module") and hasattr(model, "module")) else model
         if hasattr(core, "memory_module"):
             loss_dict["gate"] = core.memory_module.gate.detach().clone()
+            if getattr(core.memory_module, "mode", "") == "key_frame":
+                # key_frame 检索偏置强度 β/γ（零初始化，观察其是否被任务信号推开）
+                loss_dict["beta"] = core.memory_module.align_scale.detach().clone()
+                loss_dict["gamma"] = core.memory_module.w_scale.detach().clone()
         return loss_dict
 
     def _maybe_log_save_evaluate(self, loss_dict, model, trial, epoch, ignore_keys_for_eval):
