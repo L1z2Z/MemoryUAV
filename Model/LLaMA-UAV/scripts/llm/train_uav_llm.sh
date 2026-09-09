@@ -23,6 +23,8 @@ deepspeed \
     --tune_memory_module True \
     --memory_type "hidden_states" \
     --memory_mode "every_frame" \
+    --gate_loss_weight 0.5 \
+    --align_loss_weight 0.5 \
     --group_by_episode True \
     --mm_vision_select_layer -2 \
     --mm_use_im_start_end False \
