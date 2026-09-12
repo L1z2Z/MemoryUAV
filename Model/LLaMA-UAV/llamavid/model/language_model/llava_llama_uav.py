@@ -440,6 +440,19 @@ class LlavaLlamaAttForCausalLM(LlamaUAVForCausalLM, LLaMAVIDMetaForCausalLM):
             if aux_align_loss is not None:
                 loss = loss + self.align_loss_weight * aux_align_loss
 
+            # 损失分量暂存（llava_trainer 读取后随 loss 一起进终端日志/wandb）
+            self._last_loss_components = {
+                "waypoint_loss": waypoint_loss.detach().clone(),
+                "gate_loss": (
+                    aux_gate_loss.detach().clone() if aux_gate_loss is not None
+                    else hidden_states.new_zeros(())
+                ),
+                "align_loss": (
+                    aux_align_loss.detach().clone() if aux_align_loss is not None
+                    else hidden_states.new_zeros(())
+                ),
+            }
+
         if return_waypoints:
             return loss, predicted_waypoints
 

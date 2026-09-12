@@ -12,6 +12,7 @@ dist
 
 # Data
 data/
+data_memory/
 # Editor
 .idea
 *.swp

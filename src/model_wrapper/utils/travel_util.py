@@ -267,6 +267,10 @@ def preprocess_multimodal(
 
 def rotation_matrix_from_vector(x, y):
     v_x = np.array([x, y, 0])
+    # 记忆任务存在"终点回到起点"的 episode：此时 (x,y)=(0,0)，直接归一化 0/0=NaN
+    # （与训练侧 train_uav_notice.py 的修复保持一致）。退化时回退单位阵。
+    if np.linalg.norm(v_x) < 1e-6:
+        return np.eye(3)
     v_x = v_x / np.linalg.norm(v_x)
     v_y = np.array([-v_x[1], v_x[0], 0])
     v_y = v_y / np.linalg.norm(v_y)

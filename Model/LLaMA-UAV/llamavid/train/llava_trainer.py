@@ -788,6 +788,11 @@ class LLaVATrainer(Trainer):
                 # key_frame 检索偏置强度 β/γ（零初始化，观察其是否被任务信号推开）
                 loss_dict["beta"] = core.memory_module.align_scale.detach().clone()
                 loss_dict["gamma"] = core.memory_module.w_scale.detach().clone()
+            # 损失分量（waypoint_loss / gate_loss(BCE) / align_loss(InfoNCE)）
+            comps = getattr(core, "_last_loss_components", None)
+            if comps:
+                for k, v in comps.items():
+                    loss_dict[k] = v.detach().clone()
         return loss_dict
 
     def _maybe_log_save_evaluate(self, loss_dict, model, trial, epoch, ignore_keys_for_eval):
