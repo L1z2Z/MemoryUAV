@@ -216,8 +216,11 @@ class LlamaUAVModel(LlamaModel):
             if output_attentions:
                 all_self_attns += (layer_outputs[1],)
 
-            torch.cuda.empty_cache()
-        
+            # 原 torch.cuda.empty_cache()（每层一次，32 次/前向）已移除：
+            # 每次调用强制全设备同步并清空分配器缓存，后续算子全部走慢速
+            # cudaMalloc（前向 110s/步、GPU 空闲的元凶）。它只释放空闲缓存块，
+            # 并不能防止活张量导致的 OOM。
+
         hidden_states = self.norm(hidden_states)
 
         # add hidden states from the last decoder layer

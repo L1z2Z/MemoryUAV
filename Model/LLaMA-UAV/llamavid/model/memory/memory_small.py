@@ -19,7 +19,7 @@ class MemorySmall(nn.Module):
         mode: "every_frame", "key_frame"
 
         key_frame 模式（软门控 + 单元条件化检索，方案见 ~/silly-crafting-dove.md）：
-        - 每帧都存，但带软门控权重 w = σ(scorer(obs_mean, instr_emb))，用 mp 标注做 BCE 监督
+        - 每存一帧带软门控权重 w = σ(scorer(obs_mean, instr_emb))，用 mp 标注做 BCE 监督
         - 检索时注意力 logits 加偏置 β·align + γ·log(w)，align 为该帧与任一 instruction
           unit 的对齐分（InfoNCE 辅助损失训练对齐空间）
         - β/γ 初始化为 0：key_frame 起步行为与 every_frame 完全一致（恒等初始化）
@@ -125,7 +125,14 @@ class MemorySmall(nn.Module):
                     )  # [num_frames, 1, D] or [num_frames, n, D]
 
         elif self.mode == "key_frame":
-            # 软门控：每帧都存，但携带门控权重（无 w 时视为 1.0，即中性）
+            # 帧级池化存储：token 级 bank（T×~160×4096）在 900 帧 episode 上达
+            # 数 GB/槽（OOM 真因）；池化为 [B,1,D] 后 900 帧仅 7.4MB/槽，保留
+            # 全部帧（store-all）。检索偏置/门控/对齐本就工作在帧级均值特征上。
+            if self.memory_type == "hidden_states" and memory.dim() == 3 and memory.shape[1] > 1:
+                memory = memory.mean(dim=1, keepdim=True)  # [B, n, D] -> [B, 1, D]
+            # 软门控：每帧都存，但携带门控权重（无 w 时视为 1.0，即中性）。
+            # 不做硬性相似度过滤——检索端的 γ·log(w) 偏置就是可学习的软筛选，
+            # 硬删帧反而可能丢掉检索本可利用的内容。
             scores = w.detach().clone() if w is not None else memory.new_ones(self.batch_size)
             for i in range(self.batch_size):
                 if self.bank[i] is None:

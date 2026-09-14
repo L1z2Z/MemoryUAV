@@ -444,7 +444,6 @@ class LLaMAVIDMetaForCausalLM(ABC):
                         mm_output = mm_output.last_hidden_state[:, : query_tokens.shape[1]]
                         outputs.append(mm_output)
                     mm_output = torch.cat(outputs)
-                    torch.cuda.empty_cache()
                 else:
                     mm_output = self.get_model().vlm_att_encoder.bert(
                         input_ids,
@@ -547,7 +546,6 @@ class LLaMAVIDMetaForCausalLM(ABC):
                 sub_embed = (ctx_score[L:R] @ vis_embed[L:R]).mean(1)
                 outputs.append(sub_embed)
             ctx_embed = torch.cat(outputs)
-            torch.cuda.empty_cache()
         ctx_embed = self.get_model().vlm_att_val_projector(ctx_embed[:, None])
 
         # Key part 2: calculate visual embedding
@@ -596,7 +594,6 @@ class LLaMAVIDMetaForCausalLM(ABC):
         # import pdb; pdb.set_trace() # 1. 查看所有输入变量。 2. 寻找输出的 new_input_embeds 是怎么来的，
         if prompts is None and hasattr(self, "prompts"):
             prompts = self.prompts
-        torch.cuda.empty_cache()
         vision_tower = self.get_vision_tower()
         if vision_tower is None or images is None or input_ids.shape[1] == 1:
             if (

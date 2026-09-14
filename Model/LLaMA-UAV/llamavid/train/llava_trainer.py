@@ -526,7 +526,11 @@ class LLaVATrainer(Trainer):
 
             step = -1
             t1 = time.perf_counter()
+            # 分相计时（诊断用）：data=等 dataloader，prep=H2D，fwd/bwd=模型，optim=优化器步
+            self._phase_acc = {"data": 0.0, "prep": 0.0, "fwd": 0.0, "bwd": 0.0, "optim": 0.0}
             for step, inputs in enumerate(epoch_iterator):
+                _t_data = time.perf_counter() - t1
+                self._phase_acc["data"] += _t_data
                 total_batched_samples += 1
                 if rng_to_sync:
                     self._load_rng_state(resume_from_checkpoint)
@@ -551,6 +555,10 @@ class LLaVATrainer(Trainer):
 
                 with self.accelerator.accumulate(model):
                     loss_dict = self.training_step(model, inputs)
+                    _ph = getattr(self, "_last_step_phases", None)
+                    if _ph:
+                        for k in ("prep", "fwd", "bwd"):
+                            self._phase_acc[k] += _ph[k]
                     tr_loss_step = loss_dict["loss"]
                 if (
                     args.logging_nan_inf_filter
@@ -615,6 +623,7 @@ class LLaVATrainer(Trainer):
                             )
 
                     # Optimizer step
+                    _t_opt0 = time.perf_counter()
                     optimizer_was_run = True
                     if is_torch_tpu_available():
                         if self.do_grad_scaling:
@@ -641,9 +650,24 @@ class LLaVATrainer(Trainer):
                             self.lr_scheduler.step()
 
                     model.zero_grad()
+                    self._phase_acc["optim"] += time.perf_counter() - _t_opt0
                     self.state.global_step += 1
                     self.state.epoch = epoch + (step + 1 + steps_skipped) / steps_in_epoch
                     self.control = self.callback_handler.on_step_end(args, self.state, self.control)
+
+                    # 每 10 个 optimizer step 打印分相耗时（所有 rank，用于看 desync）
+                    if self.state.global_step % 10 == 0:
+                        _acc = self._phase_acc
+                        _r = self.args.local_rank if self.args.local_rank >= 0 else -1
+                        print(
+                            f"[phase r{_r}] step {self.state.global_step}: "
+                            f"data={_acc['data']:.1f}s prep={_acc['prep']:.1f} "
+                            f"fwd={_acc['fwd']:.1f} bwd={_acc['bwd']:.1f} "
+                            f"optim={_acc['optim']:.1f} (共 {sum(_acc.values()):.1f}s / 10 步)",
+                            flush=True,
+                        )
+                        for _k in _acc:
+                            _acc[_k] = 0.0
 
                     self._maybe_log_save_evaluate(
                         loss_dict, model, trial, epoch, ignore_keys_for_eval
@@ -755,7 +779,9 @@ class LLaVATrainer(Trainer):
             `torch.Tensor`: The tensor with training loss on this batch.
         """
         model.train()
+        _t0 = time.perf_counter()
         inputs = self._prepare_inputs(inputs)
+        _t1 = time.perf_counter()
 
         if is_sagemaker_mp_enabled():
             loss_mb = smp_forward_backward(model, inputs, self.args.gradient_accumulation_steps)
@@ -764,6 +790,7 @@ class LLaVATrainer(Trainer):
         with self.compute_loss_context_manager():
             # import ipdb;ipdb.set_trace()
             loss, outputs = self.compute_loss(model, inputs, return_outputs=True)
+        _t2 = time.perf_counter()
 
         if self.args.n_gpu > 1:
             loss = loss.mean()  # mean() to average on multi-gpu parallel training
@@ -775,6 +802,8 @@ class LLaVATrainer(Trainer):
                 scaled_loss.backward()
         else:
             self.accelerator.backward(loss)
+        _t3 = time.perf_counter()
+        self._last_step_phases = {"prep": _t1 - _t0, "fwd": _t2 - _t1, "bwd": _t3 - _t2}
         # multi loss log
         loss_dict = {}
         loss = loss.mean().detach()  # / self.args.gradient_accumulation_steps

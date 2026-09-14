@@ -36,6 +36,17 @@ from llamavid.model.memory.memory_small import MemorySmall
 import pdb
 
 
+def unit_cache_key(input_ids: torch.Tensor, attention_mask: torch.Tensor) -> str:
+    """units 嵌入缓存键：md5(input_ids + attention_mask)。
+    与 tools/precompute_unit_embeddings.py 保持逐字节一致。"""
+    import hashlib
+
+    h = hashlib.md5()
+    h.update(input_ids.detach().cpu().contiguous().numpy().tobytes())
+    h.update(attention_mask.detach().cpu().contiguous().numpy().tobytes())
+    return h.hexdigest()
+
+
 class LlavaConfig(LlamaConfig):
     model_type = "llava"
 
@@ -99,7 +110,9 @@ class LlavaLlamaAttForCausalLM(LlamaUAVForCausalLM, LLaMAVIDMetaForCausalLM):
         memory_type = model_args.get("memory_type") or getattr(
             config, "memory_type", "waypoint_feat"
         )
-        memory_mode = model_args.get("memory_mode") or getattr(config, "memory_mode", "every_frame")
+        memory_mode = model_args.get("memory_mode") or getattr(
+            config, "memory_mode", "every_frame"
+        )
         config.memory_type = memory_type  # 写回 config，随 checkpoint 落盘供 eval 重建
         config.memory_mode = memory_mode
         self.memory_module = MemorySmall(
@@ -140,9 +153,15 @@ class LlavaLlamaAttForCausalLM(LlamaUAVForCausalLM, LLaMAVIDMetaForCausalLM):
         output:
             encoded_units: list[list[Tensor]]
                 [B][num_units], each tensor is [4096]
+
+        优先查离线缓存（tools/precompute_unit_embeddings.py 预计算，键 = md5
+        of input_ids+attention_mask；LLM 冻结所以嵌入确定）。命中避免训练步内
+        跑 7B 前向（省时 + 消除显存碎片源）；未命中在线计算并回填内存缓存。
         """
         if instructions_units is None:
             return None
+
+        cache = getattr(self, "unit_embed_cache", None)
 
         encoded_units = []
 
@@ -150,6 +169,16 @@ class LlavaLlamaAttForCausalLM(LlamaUAVForCausalLM, LLaMAVIDMetaForCausalLM):
             if item is None:
                 encoded_units.append([])
                 continue
+
+            key = None
+            if cache is not None:
+                key = unit_cache_key(item["input_ids"], item["attention_mask"])
+                if key in cache:
+                    unit_vec = cache[key].to(device=self.device, dtype=self.dtype)
+                    encoded_units.append(
+                        [unit_vec[i].detach() for i in range(unit_vec.size(0))]
+                    )
+                    continue
 
             input_ids = item["input_ids"].to(self.device)
             attention_mask = item["attention_mask"].to(self.device)
@@ -170,7 +199,12 @@ class LlavaLlamaAttForCausalLM(LlamaUAVForCausalLM, LLaMAVIDMetaForCausalLM):
 
             unit_vec = F.normalize(unit_vec.to(dtype=self.dtype), dim=-1)
 
-            encoded_units.append([unit_vec[i].detach() for i in range(unit_vec.size(0))])
+            if cache is not None and key is not None:
+                cache[key] = unit_vec.detach().cpu()  # 回填（第二 epoch 直接命中）
+
+            encoded_units.append(
+                [unit_vec[i].detach() for i in range(unit_vec.size(0))]
+            )
 
         return encoded_units
 
@@ -194,19 +228,27 @@ class LlavaLlamaAttForCausalLM(LlamaUAVForCausalLM, LLaMAVIDMetaForCausalLM):
         instructions_units: Optional[List[dict]] = None,
         slot_ids: Optional[torch.Tensor] = None,  # batch 行 → bank 槽位映射
         slot_starts: Optional[torch.Tensor] = None,  # 本步哪些行是新 episode 的第 1 帧
-        is_mp: Optional[torch.Tensor] = None,  # [B] 当前帧是否 memory point（key_frame 辅助监督）
-        unit_ids: Optional[List[Optional[int]]] = None,  # [B] 当前帧对应的unit下标(非mp帧则为None)
+        is_mp: Optional[
+            torch.Tensor
+        ] = None,  # [B] 当前帧是否 memory point（key_frame 辅助监督）
+        unit_ids: Optional[
+            List[Optional[int]]
+        ] = None,  # [B] 当前帧对应的unit下标(非mp帧则为None)
     ) -> Union[Tuple, CausalLMOutputWithPastUAV]:
         # import pdb; pdb.set_trace()
         output_attentions = (
-            output_attentions if output_attentions is not None else self.config.output_attentions
+            output_attentions
+            if output_attentions is not None
+            else self.config.output_attentions
         )
         output_hidden_states = (
             output_hidden_states
             if output_hidden_states is not None
             else self.config.output_hidden_states
         )
-        return_dict = return_dict if return_dict is not None else self.config.use_return_dict
+        return_dict = (
+            return_dict if return_dict is not None else self.config.use_return_dict
+        )
 
         if not self.training:
             if images[0].device != self.device:
@@ -227,6 +269,12 @@ class LlavaLlamaAttForCausalLM(LlamaUAVForCausalLM, LLaMAVIDMetaForCausalLM):
         else:
             images = [image.to(dtype=self.dtype) for image in images]
 
+        # 前向分相计时（诊断用）：hist=history预处理 prep=多模态拼接(含ViT/QFormer)
+        # llm=主干前向 mem=记忆模块(含units编码)。每 20 个 micro-forward 打印一次。
+        import time as _time
+
+        _t0 = _time.perf_counter()
+
         history_embeds = []
 
         for idx in range(len(historys)):
@@ -235,6 +283,7 @@ class LlavaLlamaAttForCausalLM(LlamaUAVForCausalLM, LLaMAVIDMetaForCausalLM):
             history_embed = self.history_preprocessor(info)
             history_embeds.append(history_embed)
 
+        _t1 = _time.perf_counter()
         input_ids, attention_mask, past_key_values, inputs_embeds, labels = (
             self.prepare_inputs_labels_for_multimodal(
                 input_ids,
@@ -250,6 +299,7 @@ class LlavaLlamaAttForCausalLM(LlamaUAVForCausalLM, LLaMAVIDMetaForCausalLM):
         inputs_embeds = inputs_embeds.to(dtype=self.waypoint_emb.weight.dtype)
         inputs_embeds[labels == WAYPOINT_LABEL_TOKEN] = self.waypoint_emb.weight
 
+        _t2 = _time.perf_counter()
         outputs = self.model(
             input_ids=input_ids,
             attention_mask=attention_mask,
@@ -262,8 +312,10 @@ class LlavaLlamaAttForCausalLM(LlamaUAVForCausalLM, LLaMAVIDMetaForCausalLM):
         )
         # import pdb
         # pdb.set_trace()
+        _t3 = _time.perf_counter()
         hidden_states = outputs[0]  # [2, 299, 4096] [B, N, D]
         aux_gate_loss, aux_align_loss = None, None
+        """----------- memory module ---------"""
         if slot_ids is not None:
             if (
                 self.memory_module.memory_type == "waypoint_feat"
@@ -319,9 +371,13 @@ class LlavaLlamaAttForCausalLM(LlamaUAVForCausalLM, LLaMAVIDMetaForCausalLM):
                                 instructions_units
                             )  # [B][num_units][D]，no_grad + detach
                             if encoded_instructions_units is not None:
-                                self.memory_module.set_units(slot_list, encoded_instructions_units)
+                                self.memory_module.set_units(
+                                    slot_list, encoded_instructions_units
+                                )
 
-                gate_logits = self.memory_module.compute_gate(obs_hidden_states, slot_list)  # [B]
+                gate_logits = self.memory_module.compute_gate(
+                    obs_hidden_states, slot_list
+                )  # [B]
 
                 fused_wp = self.memory_module.integrate_memory(raw_wp)
                 predicted_waypoints = self.forward_waypoint(fused_wp)
@@ -356,12 +412,52 @@ class LlavaLlamaAttForCausalLM(LlamaUAVForCausalLM, LLaMAVIDMetaForCausalLM):
                 and self.memory_module.mode == "key_frame"
             ):
                 # 封存：软门控/单元对齐依赖 obs 级记忆内容，key_frame 只支持 hidden_states
-                raise NotImplementedError("key_frame mode only supports memory_type=hidden_states")
+                raise NotImplementedError(
+                    "key_frame mode only supports memory_type=hidden_states"
+                )
+            """----------------------------------------------------------"""
         else:
             """----------- original module without memory ---------"""
-            waypoints_feat = hidden_states[labels == WAYPOINT_LABEL_TOKEN]  # [2, 4096] [B, D]
+            waypoints_feat = hidden_states[
+                labels == WAYPOINT_LABEL_TOKEN
+            ]  # [2, 4096] [B, D]
             predicted_waypoints = self.forward_waypoint(waypoints_feat)
             """----------------------------------------------------------"""
+
+        _t4 = _time.perf_counter()
+        acc = getattr(self, "_fwd_phase_acc", None)
+        if acc is None:
+            acc = self._fwd_phase_acc = {
+                "hist": 0.0,
+                "prep": 0.0,
+                "llm": 0.0,
+                "mem": 0.0,
+                "n": 0,
+            }
+        acc["hist"] += _t1 - _t0
+        acc["prep"] += _t2 - _t1
+        acc["llm"] += _t3 - _t2
+        acc["mem"] += _t4 - _t3
+        acc["n"] += 1
+        if acc["n"] % 20 == 0:
+            import os as _os
+
+            _r = _os.environ.get("LOCAL_RANK", "-1")
+            # bank 长度统计：T 失控（OOM 嫌疑）会在此直接现形
+            _banks = [
+                (b.shape[0] if b is not None else 0)
+                for b in (getattr(self, "memory_module", None).bank if hasattr(self, "memory_module") else []) or []
+            ]
+            _obs_n = obs_hidden_states.shape[1] if slot_ids is not None else -1
+            print(
+                f"[fwd-phase r{_r}] micro-fwds={acc['n']}: "
+                f"hist={acc['hist']:.1f}s prep={acc['prep']:.1f}s "
+                f"llm={acc['llm']:.1f}s mem={acc['mem']:.1f}s "
+                f"bankT={_banks} obs_n={_obs_n} / 20",
+                flush=True,
+            )
+            for _k in ("hist", "prep", "llm", "mem"):
+                acc[_k] = 0.0
 
         """----------- memory small ---------"""
         # raw_wp = hidden_states[labels == WAYPOINT_LABEL_TOKEN]  # [B, D]
@@ -444,11 +540,13 @@ class LlavaLlamaAttForCausalLM(LlamaUAVForCausalLM, LLaMAVIDMetaForCausalLM):
             self._last_loss_components = {
                 "waypoint_loss": waypoint_loss.detach().clone(),
                 "gate_loss": (
-                    aux_gate_loss.detach().clone() if aux_gate_loss is not None
+                    aux_gate_loss.detach().clone()
+                    if aux_gate_loss is not None
                     else hidden_states.new_zeros(())
                 ),
                 "align_loss": (
-                    aux_align_loss.detach().clone() if aux_align_loss is not None
+                    aux_align_loss.detach().clone()
+                    if aux_align_loss is not None
                     else hidden_states.new_zeros(())
                 ),
             }
@@ -465,7 +563,12 @@ class LlavaLlamaAttForCausalLM(LlamaUAVForCausalLM, LLaMAVIDMetaForCausalLM):
         )
 
     def prepare_inputs_for_generation(
-        self, input_ids, past_key_values=None, attention_mask=None, inputs_embeds=None, **kwargs
+        self,
+        input_ids,
+        past_key_values=None,
+        attention_mask=None,
+        inputs_embeds=None,
+        **kwargs,
     ):
         if past_key_values:
             input_ids = input_ids[:, -1:]

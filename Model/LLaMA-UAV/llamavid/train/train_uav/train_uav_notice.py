@@ -95,6 +95,11 @@ def waypoint2angle(waypoints):
     return np.array(angle_and_norm)
 
 
+HISTORY_WINDOW = 50  # prompt 中 history waypoint 的最大帧数（与 eval 侧 travel_util 一致）。
+# 记忆 episode 最长 ~900 帧，全量 history 会让 prompt 随进度线性膨胀到 1500+ tokens
+# （激活峰值随 episode 深度翻倍 = 反复 OOM 的根因），窗口化后 prompt 恒定 ~680 tokens。
+
+
 @dataclass
 class ModelArguments:
     model_name_or_path: Optional[str] = field(default="facebook/opt-125m")
@@ -107,6 +112,9 @@ class ModelArguments:
     memory_mode: Optional[str] = field(default=None)  # "every_frame" or "key_frame"
     gate_loss_weight: float = field(default=0.5)  # key_frame 软门控 BCE 权重 λ1
     align_loss_weight: float = field(default=0.5)  # key_frame 单元对齐 InfoNCE 权重 λ2
+    unit_embed_cache_path: Optional[str] = field(
+        default=None
+    )  # 离线 units 嵌入缓存（tools/precompute_unit_embeddings.py 生成）
     vision_tower: Optional[str] = field(default=None)
     image_processor: Optional[str] = field(default=None)
     mm_vision_select_layer: Optional[int] = field(default=-1)  # default to the last layer
@@ -798,6 +806,30 @@ class LazySupervisedDataset(Dataset):
     def __len__(self):
         return len(self.list_data_dict)
 
+    def _cached_load(self, path, loader):
+        """worker 内文件缓存。episode 流式训练会在连续数十步内反复访问同一批
+        episode 的大文件（memory 数据单个 rgb_imgs.tensor 约 1GB、merged_data.json
+        数 MB），逐行整文件反序列化曾是 80s/it 的主因。按字节预算 LRU 淘汰。
+        懒初始化：不依赖子类（EpisodeStepDataset）调用父类 __init__。"""
+        cache = getattr(self, "_file_cache", None)
+        if cache is None:
+            from collections import OrderedDict
+
+            cache = self._file_cache = OrderedDict()
+            self._file_cache_bytes = 0
+            self._file_cache_budget_bytes = 6 * 1024**3  # 每 worker 6GB；实际 6 rank × 8 worker = 48 个，共 ≤288GB（24GB 预算会超全机 1TB）
+        if path in cache:
+            cache.move_to_end(path)
+            return cache[path][0]
+        obj = loader(path)
+        nbytes = os.path.getsize(path)
+        self._file_cache_bytes += nbytes
+        cache[path] = (obj, nbytes)
+        while self._file_cache_bytes > self._file_cache_budget_bytes and len(cache) > 1:
+            _, (_, evicted) = cache.popitem(last=False)
+            self._file_cache_bytes -= evicted
+        return obj
+
     @property
     def lengths(self):
         length_list = []
@@ -897,22 +929,24 @@ class LazySupervisedDataset(Dataset):
             frame_num = infos["frame"]
             break
 
-        with open(json_path, "r") as f:
-            sources = json.load(f)
+        sources = self._cached_load(json_path, lambda p: json.load(open(p)))
 
         # key_frame 辅助监督：episode 级 instruction_units.json（TravelUAV_memory 数据才有）。
         # traj_idx 为 0-based trajectory 行号；merged_data 帧号 frame_num 为 1-based（L917 的取图逻辑）
         units_path = os.path.join(traj_dir, "instruction_units.json")
         units_text, is_mp, unit_id = None, 0, None
         if os.path.exists(units_path):
-            with open(units_path, "r") as f:
-                instruction_units = json.load(f)
+            instruction_units = self._cached_load(units_path, lambda p: json.load(open(p)))
             units_text = [u["environment"] for u in instruction_units]
             traj_row = frame_num - 1
             for uid, u in enumerate(instruction_units):
                 if u.get("traj_idx") == traj_row:
                     is_mp, unit_id = 1, uid
                     break
+
+        # 注：实测完整指令 p99 prompt ≈ 700 tokens < model_max_length 2048，
+        # 无截断，且含动作/转向语义（units 的 environment 串只有地标描述），
+        # 故保留完整指令进 prompt。units 仅用于检索/辅助监督。
 
         if isinstance(i, int):
             sources = [sources]
@@ -935,7 +969,12 @@ class LazySupervisedDataset(Dataset):
             # rgb image load
             """
             images_npy_path = os.path.join(traj_dir, "rgb_imgs.tensor")
-            image = torch.load(images_npy_path)[(frame_num - 1) * 5 : frame_num * 5]
+            # 整文件约 1GB/episode，走 worker 内缓存（连续帧复用），只切当前 5 帧。
+            # 必须 .clone()：torch 跨进程序列化视图会连带整个底层 storage
+            # （975MB）写入 /dev/shm，4 行×队列深度足以打满 504G shm（Bus error）
+            image = self._cached_load(images_npy_path, torch.load)[
+                (frame_num - 1) * 5 : frame_num * 5
+            ].clone()
             stage, future_delta, assist = self.get_stage(sources[0]["trajectory"], frame_num)
 
             cur_pos = sources[0]["trajectory"][frame_num - 1][:3]
@@ -1071,7 +1110,11 @@ class LazySupervisedDataset(Dataset):
         if "image_feature_path" in ori_sources[0]:
             data_dict["image"] = image
             trajectory_data = np.array(ori_sources[0]["trajectory"])
-            history_waypoint = trajectory_data[0:frame_num, 0:3]
+            # 50 帧滑动窗口（末尾=当前帧，监督的相对原点不变）——防 prompt 随
+            # episode 进度线性膨胀（OOM 根因）；与 eval 侧 travel_util 同参
+            history_waypoint = trajectory_data[
+                max(0, frame_num - HISTORY_WINDOW) : frame_num, 0:3
+            ]
             waypoint = trajectory_data[
                 frame_num : min(ori_sources[0]["length"], frame_num + 7), 0:3
             ]
@@ -1416,6 +1459,14 @@ def train():
         **bnb_model_from_pretrained_args,
     )
     model.config.use_cache = False
+
+    # 离线 units 嵌入缓存：命中则训练步内无需跑 7B 前向（省时 + 显存友好）
+    if model_args.unit_embed_cache_path and os.path.exists(model_args.unit_embed_cache_path):
+        model.unit_embed_cache = torch.load(model_args.unit_embed_cache_path)
+        rank0_print(
+            f"[unit-cache] 已加载 {len(model.unit_embed_cache)} 条离线 units 嵌入: "
+            f"{model_args.unit_embed_cache_path}"
+        )
 
     if model_args.freeze_backbone:
         model.requires_grad_(False)

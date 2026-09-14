@@ -265,6 +265,9 @@ def preprocess_multimodal(
     return sources
 
 
+HISTORY_WINDOW = 50  # prompt 中 history waypoint 的最大帧数（与训练侧 train_uav_notice 一致）
+
+
 def rotation_matrix_from_vector(x, y):
     v_x = np.array([x, y, 0])
     # 记忆任务存在"终点回到起点"的 episode：此时 (x,y)=(0,0)，直接归一化 0/0=NaN
@@ -325,6 +328,8 @@ def prepare_data_to_inputs(
             continue
         deltas.append((np.array(source["sensors"]["state"]["position"]) - pos))
     history_waypoint = np.array([(rot.T @ delta) for delta in deltas])
+    # 50 帧滑动窗口（末尾=当前位置）——与训练侧同参，防 prompt 随 episode 线性膨胀
+    history_waypoint = history_waypoint[-HISTORY_WINDOW:]
     rotation_to_target = None
 
     target_point = np.array(rot.T @ (target_point - pos))
