@@ -5,7 +5,7 @@
 # PATH_TYPE_LIST="full easy hard" # full easy hard
 
 ROOT_DIR='/home/hhl/TravelUAV/TravelUAV'
-ANALYSIS_LIST="/data2/shared/xrf/TravelUAV/eval_results/memory_sequence/key_frame_v2_fixed_tiny_diff"
+ANALYSIS_LIST="/data2/shared/xrf/TravelUAV/eval_results/memory_sequence/baseline_B2_merged"
 PATH_TYPE_LIST="full easy hard"
 
 # CUDA_VISIBLE_DEVICES=0 python3 ./AirVLN/utils/metric.py \

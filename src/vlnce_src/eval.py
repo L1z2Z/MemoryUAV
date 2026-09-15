@@ -101,6 +101,10 @@ def eval(model_wrapper: BaseModelWrapper, assist: Assist, eval_env: AirVLNENV, e
                 refined_waypoints = model_wrapper.run(
                     inputs=inputs, episodes=batch_state.episodes, rot_to_targets=rot_to_targets
                 )  # key function
+                if args.avoidance_help:
+                    refined_waypoints = assist.apply_avoidance(
+                        refined_waypoints, batch_state.episodes
+                    )
                 eval_env.makeActions(refined_waypoints)
                 outputs = eval_env.get_obs()
                 batch_state.update_from_env_output(outputs)

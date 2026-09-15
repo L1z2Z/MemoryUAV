@@ -64,6 +64,9 @@ class CommonArguments:
     # counting 同类多实例会误停、PEA 终点是返航起点非地标），True/False 强制覆盖
     dino_stop: Optional[bool] = field(default=None)
     memory_help: bool = field(default=False)
+    # 仅避障辅助（动作层，任务无关）：贴近障碍时收缩水平位移并强制爬升。
+    # 不碰 prompt（与 always_help/use_gt 的任务级提示正交）；默认关以保持可比
+    avoidance_help: bool = field(default=False)
     memory_help_radius: float = field(default=15.0)
 
     dataset_path: Optional[str] = field(default=None)

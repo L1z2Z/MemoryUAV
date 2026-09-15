@@ -194,6 +194,14 @@ def evaluate(eval_dir, task, radii=(5.0, 10.0)):
     ep_dirs = sorted(
         d for d in glob.glob(os.path.join(eval_dir, "*")) if os.path.isdir(d)
     )
+    # 去重：同一 episode 可能以 sequence_X / oracle_sequence_X / success_sequence_X
+    # 多种前缀被重复保存（历史 wrap bug / 多次重跑），只保留最新一次
+    by_name = {}
+    for d in ep_dirs:
+        key = os.path.basename(d).replace("success_", "").replace("oracle_", "")
+        if key not in by_name or os.path.getmtime(d) > os.path.getmtime(by_name[key]):
+            by_name[key] = d
+    ep_dirs = sorted(by_name.values())
     fn = TASK_METRICS[task]
     reports = {}
     for radius in radii:

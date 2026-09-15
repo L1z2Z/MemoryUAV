@@ -232,6 +232,11 @@ class AirVLNENV:
         gc.collect()
 
     def next_minibatch(self, skip_scenes=[], data_it=0):
+        # 上一轮已在收尾补齐过（奇数 episode 数的 wrap）：本轮直接终止，
+        # 防止从重排队首借人后开启第二遍全量重飞（tqdm it 数超过 total 的元凶）
+        if getattr(self, "_stop_next", False):
+            self.batch = None
+            return None
         batch = []
         while True:
             if self.index_data >= len(self.data):
@@ -248,6 +253,7 @@ class AirVLNENV:
 
                 self.index_data = self.batch_size - len(batch)
                 batch += self.data[:self.index_data]
+                self._stop_next = True  # 收尾补齐的 batch 服务完即全部结束
                 break
 
             new_trajectory = self.data[self.index_data]

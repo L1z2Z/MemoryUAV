@@ -83,6 +83,31 @@ class Assist:
                 dones[i] = True
         return collisions, dones
     
+    def apply_avoidance(self, waypoints_world, episodes):
+        """仅避障辅助（L3，动作层）：深度检测贴近障碍时，收缩该步水平推进并
+        强制爬升。任务无关——不依赖指令/目标语义，不碰 prompt。原地修改并返回。
+        深度约定与 depth_detection 一致（中心裁剪最小值 /2.55 = 米）。"""
+        for i, wps in enumerate(waypoints_world):
+            ep = episodes[i]
+            if "depth" not in ep[-1] or "sensors" not in ep[-1]:
+                continue
+            depths = []
+            for cid in range(len(RGB_FOLDER)):
+                img = np.array(ep[-1]["depth"][cid])[64:192, 64:192]
+                depths.append(float(img.min()) / 2.55)  # [front,left,right,rear,down]
+            cur = np.array(ep[-1]["sensors"]["state"]["position"], dtype=float)
+            stop_and_climb = depths[0] < 8.0 or depths[1] < 5.0 or depths[2] < 5.0
+            climb_only = depths[4] < 4.0
+            if not (stop_and_climb or climb_only):
+                continue
+            for k in range(len(wps)):
+                wp = np.array(wps[k], dtype=float)
+                if stop_and_climb:
+                    wp[0], wp[1] = cur[0], cur[1]  # 取消水平推进
+                wp[2] = max(wp[2], cur[2] + 2.0)  # 至少爬升 2m
+                wps[k] = wp.tolist()
+        return waypoints_world
+
     def depth_detection(self, episodes):
         self.depth_results = []
         is_helps = [False for _ in range(len(episodes))]
