@@ -263,6 +263,25 @@ env_exec_path_dict = {
         'bash_name': 'ModernCityMap',
         'exec_path': './closeloop_envs',
     },
+    # ---- TravelUAV_memory 记忆数据集地图 ----
+    # ModernCityDowntown：二进制已存在；LondonStreet/NordicHarbour/BrushifyUrban
+    # 尚需放置 UE 打包（<name>/Binaries/Linux/<name> + <name>.sh）后才能使用
+    "ModernCityDowntown": {
+        'bash_name': 'ModernCityDowntown',
+        'exec_path': './closeloop_envs',
+    },
+    "LondonStreet": {
+        'bash_name': 'London_Street',  # 打包产物目录/内部二进制带下划线（London_Street），数据集地图名无下划线
+        'exec_path': './closeloop_envs',
+    },
+    "NordicHarbour": {
+        'bash_name': 'NordicHarbour',
+        'exec_path': './closeloop_envs',
+    },
+    "BrushifyUrban": {
+        'bash_name': 'BrushifyUrban',
+        'exec_path': './closeloop_envs',
+    },
     "Carla_Town01": {
         'bash_name': 'CarlaUE4',
         'exec_path': './carla_town_envs/Town01/LinuxNoEditor',

@@ -7,9 +7,15 @@ from PIL import Image
 from src.vlnce_src.env_uav import RGB_FOLDER, DEPTH_FOLDER
 from collections import deque
 class Assist:
-    def __init__(self, always_help = False, use_gt = False, device=0):
+    def __init__(self, always_help = False, use_gt = False, device=0,
+                 no_help=False, memory_help=False, memory_help_radius=15.0):
         self.always_help = always_help
         self.use_gt = use_gt
+        # no_help: 完全不提供任何帮助（notices 全 None，走默认 stage）
+        # memory_help: 用记忆点进度词表（替代目标导航 5 词表），每步都给
+        self.no_help = no_help
+        self.memory_help = memory_help
+        self.memory_help_radius = memory_help_radius
         self.dino_monitor = None
         self.dino_results = []
         self.depth_results = []
@@ -61,16 +67,18 @@ class Assist:
             distance = np.array(prev_episode[-1]["sensors"]["state"]["position"]) - np.array(current_episode[-1]["sensors"]["state"]["position"])
             distance = np.linalg.norm(np.array(distance))
             diffs = np.array(diffs)
-            if np.all(diffs < 3):
-                collision_type = 'tiny diff'
-            elif close_collision:
+            # 注：原 'tiny diff'（深度图几乎不变）与 'distance'（位移<0.1m）两类
+            # "静止=碰撞" 判定已删除——静止现在是合法终止信号（静止终止判据），
+            # 把悬停判成坠机会屠杀慢启动/收尾悬停的 episode（实测 45% 首步被判死）。
+            # 真实贴近碰撞由深度零值占比（close）捕捉。
+            if close_collision:
                 collision_type = 'close'
-            elif distance < 0.1:
-                collision_type = 'distance'
+            else:
+                collision_type = None
             
             if collision_type is not None:
                 print('collision type: ', collision_type)
-            collisions[i] = np.all(diff < 3) or close_collision or distance < 0.1
+            collisions[i] = close_collision
             if collisions[i] and not dones[i]:
                 dones[i] = True
         return collisions, dones
@@ -210,7 +218,11 @@ class Assist:
                     assist_notices[i] = 'right'
         return assist_notices
 
-    def get_assist_notice(self, episodes, trajs, object_infos, target_positions):
+    def get_assist_notice(self, episodes, trajs, object_infos, target_positions, units_raw=None):
+        if self.no_help:
+            return [None for _ in range(len(episodes))]
+        if self.memory_help:
+            return self.get_assist_notice_memory(episodes, trajs, units_raw)
         assist_notices = [None for _ in range(len(episodes))]
         is_helps = [False for _ in range(len(episodes))]
         if not self.always_help:
@@ -225,7 +237,46 @@ class Assist:
         else:
             assist_notices = self.get_assist_notice_with_rule(episodes, object_infos, target_positions, is_helps)
         return assist_notices
-    
+
+    def get_assist_notice_memory(self, episodes, trajs, units_raw):
+        """记忆基准的记忆点进度提示。
+        记忆点 = instruction_units 中带 traj_idx 的单元（GT 轨迹 0-based 行号）。
+        无状态统计：UAV 已飞路径（episodes 内全部历史观测位置）中，落入各记忆点
+        memory_help_radius 半径内的个数 x，提示"已抵达x个记忆点，需要前往第x+1
+        个记忆点"；全部抵达后提示完成。无 units 的老数据不提供记忆帮助（None）。
+        注：该词表与训练 prompt（take off/landing/left/right/cruise）不同分布，
+        属记忆基准专用引导，与无助基线对比使用。"""
+        assist_notices = [None for _ in range(len(episodes))]
+        for i in range(len(episodes)):
+            units = units_raw[i] if units_raw is not None else None
+            if not units:
+                continue
+            mp_rows = [u['traj_idx'] for u in units if u.get('traj_idx') is not None]
+            traj = trajs[i]
+            mp_positions = [
+                np.array(traj[r]['position']) for r in mp_rows if r < len(traj)
+            ]
+            if not mp_positions:
+                continue
+            visited = [
+                np.array(obs['sensors']['state']['position']) for obs in episodes[i]
+            ]
+            if not visited:
+                continue
+            # 前缀语义：按记忆点顺序计数，直到第一个未进入半径的——
+            # 记忆任务轨迹常绕圈重访，无序计数会提前计入后方的记忆点
+            reached = 0
+            for mp in mp_positions:
+                if min(float(np.linalg.norm(v - mp)) for v in visited) < self.memory_help_radius:
+                    reached += 1
+                else:
+                    break
+            if reached < len(mp_positions):
+                assist_notices[i] = f"已抵达{reached}个记忆点，需要前往第{reached + 1}个记忆点"
+            else:
+                assist_notices[i] = f"已抵达全部{len(mp_positions)}个记忆点"
+        return assist_notices
+
     def dino_target_detection(self, episodes, object_infos) -> list[list]:
         target_detections = []
         if self.dino_monitor is None:

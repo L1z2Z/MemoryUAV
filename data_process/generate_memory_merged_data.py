@@ -28,7 +28,9 @@ from scipy.spatial.transform import Rotation as R
 # SCENE = "ModularPark"  # 场景名称
 # TASK = "sequence"  # 任务类型名称
 DATASET_ROOT = "/data6/shared/TravelUAV_memory"  # 数据集路径
-INSTRUCTION_ROOT = "/data6/shared/TravelUAV_instructions/input"  # 任务指令路径（{task}/{scene}/{task}_{seq}.json）
+INSTRUCTION_ROOT = (
+    "/data6/shared/TravelUAV_instructions/input"  # 任务指令路径（{task}/{scene}/{task}_{seq}.json）
+)
 CHECK_ROOT = "/data6/shared/TravelUAV_instructions/input_raw"  # 检查文件路径（{task}/{scene}/{task}_{seq}.json，status=="valid" 才处理）
 UNITS_ROOT = "/data6/shared/TravelUAV_instructions/output"  # instruction_units 路径（{task}/{scene}/{task}_{seq}.json）
 # =========================================================
@@ -149,9 +151,7 @@ def main():
         print(f"[跳过] {SCENE}/{TASK}: 数据集任务目录不存在", file=sys.stderr)
         return
 
-    ep_names = sorted(
-        n for n in os.listdir(task_dir) if re.fullmatch(rf"{TASK}_\d{{4}}", n)
-    )
+    ep_names = sorted(n for n in os.listdir(task_dir) if re.fullmatch(rf"{TASK}_\d{{4}}", n))
     stats = {"valid": 0, "invalid_status": 0, "missing": 0, "skipped_existing": 0}
     preview_done = False
 
@@ -223,15 +223,11 @@ def main():
                     json.dump(units, f, ensure_ascii=False)
                 validate_units(units, len(traj_world), tag)
             else:
-                print(
-                    f"[警告] {tag}: 缺 instruction_units 文件，未复制", file=sys.stderr
-                )
+                print(f"[警告] {tag}: 缺 instruction_units 文件，未复制", file=sys.stderr)
 
             if not preview_done:
                 print(f"[示例] {tag} 指令: {instruction[:150]}...")
-                print(
-                    f"[示例] {tag} trajectory[0] (应为全零): {merged['trajectory'][0]}"
-                )
+                print(f"[示例] {tag} trajectory[0] (应为全零): {merged['trajectory'][0]}")
                 print(
                     f"[示例] {tag} trajectory[-1]: {[round(v, 2) for v in merged['trajectory'][-1]]}"
                 )

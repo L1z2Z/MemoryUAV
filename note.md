@@ -161,3 +161,17 @@ every_frame_waypoint_feat--TravelUAV--memory_module 训练时没有冻结 mm_pro
 
   1. 终点/成功判定 = 到 GT 轨迹终点的距离（PEA 返航任务的终点就是起点 ✓；sequence 的终点在末记忆点附近 ✓）
   2. PEA 无终点地标 → Dino 判停不触发，靠 maxWaypoints/stuck 结束——如果你希望 PEA 判停也用地标（比如最后路过的地标），说一声我来改
+
+************************************************************************************************************************************  
+
+  两个遗留事项（到时候找我了）
+
+  1. B2 的 eval 前需要 merge：训练产物是 PeftModel（adapter）格式，需要适配 tools/merge_lora_checkpoint.py 转成可 from_pretrained 的全量模型（B1 无此问题，直接可 eval）
+  2. eval 配对：eval_memory_sequence.sh 换 --model_path 指向 B2/B1 输出 + 换 --eval_save_path（如 memory_sequence/baseline_B2）即可
+
+  到这一步，你的实验矩阵齐了：原始模型（未训练）→ B1（同预算无记忆）→ B2（强微调无记忆）→ key_frame（记忆模块），四个点在同一个 benchmark 上可比较。
+
+  1. 不要在训练运行中修改数据集文件——训练在实时读它们；下轮训练前的“合成尾巴”（episode 末尾静止步，闭悬停分布缺口）在 collator 层做，不动数据
+  2. B2 训练完成后 eval 前需要 merge LoRA（到时候找我了）
+
+  下一步就绪的操作：等 key_frame 训完 → 跑 B2/B1 基线 → eval_memory_sequence.sh 正式跑 sequence（30 episodes）→ memory_metric.sh 出第一份记忆指标表。

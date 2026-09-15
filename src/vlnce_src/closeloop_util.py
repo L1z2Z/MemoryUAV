@@ -2,6 +2,7 @@
 import json
 import random
 import shutil
+from utils.logger import logger
 
 import cv2
 import numpy as np
@@ -36,7 +37,8 @@ def initialize_env(dataset_path, save_path, train_json_path, activate_maps=[]):
     return train_env
 
 def initialize_env_eval(dataset_path, save_path, eval_json_path):
-    train_env = AirVLNENV(batch_size=args.batchSize, dataset_path=dataset_path, save_path=save_path, eval_json_path=eval_json_path)
+    train_env = AirVLNENV(batch_size=args.batchSize, dataset_path=dataset_path, save_path=save_path,
+                          eval_json_path=eval_json_path, activate_maps=args.activate_maps)
     return train_env
 
 def save_to_dataset_dagger(episodes, path, dagger_it, teacher_after_collision_steps):
@@ -73,7 +75,14 @@ def save_to_dataset_eval(episodes, path, ori_traj_dir):
 
     ori_obj = os.path.join(ori_traj_dir, 'object_description.json')
     target_obj = os.path.join(root_path, 'object_description.json')
-    shutil.copy2(ori_obj, target_obj)
+    if os.path.exists(ori_obj):
+        shutil.copy2(ori_obj, target_obj)
+    else:
+        # TravelUAV_memory 的 episode 无此文件：用地标清单充当，保持下游工具兼容
+        units_obj = os.path.join(ori_traj_dir, 'objects_info.json')
+        content = json.load(open(units_obj)) if os.path.exists(units_obj) else {}
+        with open(target_obj, 'w') as f:
+            json.dump(content, f)
     with open(os.path.join(path, 'ori_info.json'), 'w') as f:
         json.dump({'ori_traj_dir': ori_traj_dir}, f)
 
@@ -223,6 +232,7 @@ class EvalBatchState:
         self.target_positions = [b['object_position'] for b in env_batchs]
         self.object_infos = [self._get_object_info(b) for b in env_batchs]
         self.trajs = [b['trajectory'] for b in env_batchs]
+        self.units_raw = [b.get('instruction_units_raw') for b in env_batchs]  # 记忆点进度提示用
         self.ori_data_dirs = [b['trajectory_dir'] for b in env_batchs]
         self.dones = [False] * batch_size
         self.predict_dones = [False] * batch_size
@@ -243,7 +253,10 @@ class EvalBatchState:
 
     def _get_object_info(self, batch):
         object_desc_dict = self._load_object_description()
-        return object_desc_dict.get(batch['object']['asset_name'].replace("AA", ""))
+        asset = batch['object']['asset_name']
+        # "AA" 削除是原始数据的命名 hack；记忆资产名本身含 AA 前缀（AASM_*），
+        # 削后查不到——先试 mangled 键，回退原始名
+        return object_desc_dict.get(asset.replace("AA", "")) or object_desc_dict.get(asset)
 
     def _load_object_description(self):
         with open(args.object_name_json_path, 'r') as f:
@@ -275,9 +288,26 @@ class EvalBatchState:
             if target_distance_increasing_for_10frames(self.distance_to_ends[i]):
                 self.collisions[i] = True
                 self.dones[i] = True
+            # 静止终止（全任务统一）：最近 K 个 sub-frame 位置包围盒对角线 < 阈值
+            # → 模型自认结束（悬停）。metric 侧可从保存的日志位置序列重算复核。
+            K = int(args.stationary_window)
+            if not self.dones[i] and len(self.episodes[i]) >= K:
+                pts = np.array(
+                    [ep["sensors"]["state"]["position"] for ep in self.episodes[i][-K:]]
+                )
+                if float(np.linalg.norm(pts.max(axis=0) - pts.min(axis=0))) < args.stationary_move_thresh:
+                    self.dones[i] = True
+                    logger.info(
+                        "[stationary-stop] slot {} 停于 {} (sub-frames {})".format(
+                            i, pts[-1].tolist(), len(self.episodes[i])
+                        )
+                    )
 
     def get_assist_notices(self):
-        return self.assist.get_assist_notice(self.episodes, self.trajs, self.object_infos, self.target_positions)
+        return self.assist.get_assist_notice(
+            self.episodes, self.trajs, self.object_infos, self.target_positions,
+            units_raw=self.units_raw,
+        )
 
     def update_metric(self):
         for i in range(self.batch_size):

@@ -114,6 +114,8 @@ class AirVLNSimulatorClientTool:
         self.airsim_ip = '127.0.0.1'
         self._init_check()
         self.objects_name_cnt = [[0 for _ in list(item['open_scenes'])] for item in machines_info ]
+        # 每个 env 槽位当前存活的已生成资产名（换 episode 时全量销毁）
+        self.spawned_object_names = [[[] for _ in list(item['open_scenes'])] for item in machines_info ]
 
     def _init_check(self) -> None:
         ips = [item['MACHINE_IP'] for item in self.machines_info]
@@ -555,21 +557,28 @@ class AirVLNSimulatorClientTool:
         return True
     
     def setObjects(self, object_list: list):
-        def _setObject(airsim_client: airsim.VehicleClient, object_info: dict) -> None:
+        """按 env 槽位设置本条 episode 的全部资产。
+        记忆数据为多地标列表；换 episode 时先销毁该槽位上一条 episode 的
+        所有已生成资产（防止地图资产逐条累积）。老数据的单 dict 条目自动兼容。"""
+        def _setObject(airsim_client: airsim.VehicleClient, object_infos: list,
+                       slot_spawned: list, cnt_start: int) -> None:
             if airsim_client is None:
                 raise Exception('error')
-                return
-            asset_name = object_info['asset_name']
-            pose = object_info['pose']
-            scale = object_info['scale']
-            object_cnt = object_info['object_cnt']
-            if object_cnt > 0:
-                airsim_client.simDestroyObject('my_object_' + str(object_cnt - 1))
-            success = airsim_client.simSpawnObject(
-                    'my_object_' + str(object_cnt), asset_name, pose, scale, physics_enabled=False, is_blueprint=False)
+            for name in slot_spawned:
+                airsim_client.simDestroyObject(name)
+            slot_spawned.clear()
+            cnt = cnt_start
+            for object_info in object_infos:
+                obj_name = 'my_object_' + str(cnt)
+                success = airsim_client.simSpawnObject(
+                    obj_name, object_info['asset_name'], object_info['pose'], object_info['scale'],
+                    physics_enabled=False, is_blueprint=False)
+                if success:
+                    slot_spawned.append(obj_name)
+                cnt += 1
             airsim_client.simContinueForFrames(1)
             airsim_client.simPause(True)
-            return success
+            return True
 
         threads = []
         thread_results = []
@@ -577,11 +586,18 @@ class AirVLNSimulatorClientTool:
         for index_1 in range(len(self.airsim_clients)):
             threads.append([])
             for index_2 in range(len(self.airsim_clients[index_1])):
-                object_list[cnt]['object_cnt'] = self.objects_name_cnt[index_1][index_2]
+                object_infos = object_list[cnt]
+                if isinstance(object_infos, dict):  # 老数据单目标兼容
+                    object_infos = [object_infos]
                 threads[index_1].append(
-                    MyThread(_setObject, (self.airsim_clients[index_1][index_2], object_list[cnt]))
+                    MyThread(_setObject, (
+                        self.airsim_clients[index_1][index_2],
+                        object_infos,
+                        self.spawned_object_names[index_1][index_2],
+                        self.objects_name_cnt[index_1][index_2],
+                    ))
                 )
-                self.objects_name_cnt[index_1][index_2] += 1
+                self.objects_name_cnt[index_1][index_2] += len(object_infos)
                 cnt += 1
 
         for index_1, _ in enumerate(threads):

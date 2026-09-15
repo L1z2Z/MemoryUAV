@@ -34,8 +34,11 @@ from llamavid import conversation as conversation_lib
 def load_model(args):
     model_path = os.path.expanduser(args.model_path)
     model_name = get_model_name_from_path(model_path)
+    # device_map=None：禁用 accelerate 的 auto placement（按加载瞬间空闲显存
+    # 非确定性分流，曾把 head 模块挤到 CPU → 运行时 device mismatch）。
+    # 改为 CPU 全量加载，最后统一 .to(cuda)，行为确定。
     tokenizer, model, image_processor, _ = load_pretrained_model(
-        model_path, args.model_base, model_name, args.batch_size
+        model_path, args.model_base, model_name, args.batch_size, device_map=None
     )
 
     smarter_tokenizer_and_embedding_resize(
@@ -64,6 +67,7 @@ def load_model(args):
         )
         model.load_state_dict(mm_projector_weights, strict=False)
 
+    model = model.to("cuda" if torch.cuda.is_available() else "cpu")
     return tokenizer, model, image_processor
 
 

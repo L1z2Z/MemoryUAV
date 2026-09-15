@@ -1,5 +1,6 @@
 import argparse
 import os
+from typing import Optional
 import datetime
 from pathlib import Path
 from utils.CN import CN
@@ -53,6 +54,17 @@ class CommonArguments:
     gpu_id: int = field(default=3, metadata={"help": "simulator gpus"})
     always_help: bool = field(default=False)
     use_gt: bool = field(default=False)
+    no_help: bool = field(default=False)
+    # 静止终止（全任务统一）：最近 stationary_window 个观测 sub-frame（episode 逐
+    # sub-frame 记录，5/action）的位置包围盒对角线 < stationary_move_thresh（米）
+    # → 判定模型自认结束（悬停）。保守取值：过早误终止会截断 RMPR 等过程指标
+    stationary_window: int = field(default=25)
+    stationary_move_thresh: float = field(default=2.0)
+    # Dino 视觉判停：None=按任务自动（sequence 开，counting/pea/prospective 关——
+    # counting 同类多实例会误停、PEA 终点是返航起点非地标），True/False 强制覆盖
+    dino_stop: Optional[bool] = field(default=None)
+    memory_help: bool = field(default=False)
+    memory_help_radius: float = field(default=15.0)
 
     dataset_path: Optional[str] = field(default=None)
     eval_json_path: Optional[str] = field(default=None)

@@ -30,8 +30,26 @@ from src.vlnce_src.closeloop_util import (
 )
 
 
+def _detect_task_type(eval_json_path):
+    """从 valset 路径推断任务类型：sequence / counting / position_env_action / prospective"""
+    p = str(eval_json_path).lower()
+    for t in ("position_env_action", "counting", "prospective", "sequence"):
+        if t in p:
+            return t
+    return "sequence"
+
+
 def eval(model_wrapper: BaseModelWrapper, assist: Assist, eval_env: AirVLNENV, eval_save_dir):
     model_wrapper.eval()
+
+    # Dino 视觉判停按任务开关：仅 sequence 默认开（counting 同类多实例会误停、
+    # PEA 终点是返航起点非地标、prospective 按设计关）；--dino_stop True/False 强制覆盖
+    _task = _detect_task_type(args.eval_json_path)
+    dino_stop_enabled = (
+        args.dino_stop if args.dino_stop is not None else (_task == "sequence")
+    )
+    print(f"[eval] task={_task} dino_stop={dino_stop_enabled} "
+          f"stationary_stop(K={args.stationary_window}, thresh={args.stationary_move_thresh}m)")
 
     with torch.no_grad():
         dataset = BatchIterator(eval_env)
@@ -87,9 +105,12 @@ def eval(model_wrapper: BaseModelWrapper, assist: Assist, eval_env: AirVLNENV, e
                 outputs = eval_env.get_obs()
                 batch_state.update_from_env_output(outputs)
 
-                batch_state.predict_dones = model_wrapper.predict_done(
-                    batch_state.episodes, batch_state.object_infos
-                )
+                if dino_stop_enabled:
+                    batch_state.predict_dones = model_wrapper.predict_done(
+                        batch_state.episodes, batch_state.object_infos
+                    )
+                else:
+                    batch_state.predict_dones = [False] * len(batch_state.episodes)
 
                 batch_state.update_metric()
 
@@ -132,7 +153,13 @@ if __name__ == "__main__":
     model_args.batch_size = args.batchSize
     model_wrapper = TravelModelWrapper(model_args=model_args, data_args=data_args)
 
-    assist = Assist(always_help=args.always_help, use_gt=args.use_gt)
+    assist = Assist(
+        always_help=args.always_help,
+        use_gt=args.use_gt,
+        no_help=args.no_help,
+        memory_help=args.memory_help,
+        memory_help_radius=args.memory_help_radius,
+    )
 
     print("Assist setting: always_help --", args.always_help, "    use_gt --", args.use_gt)
 

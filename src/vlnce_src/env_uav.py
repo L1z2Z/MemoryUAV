@@ -57,6 +57,14 @@ def prepare_object_map():
         map_dict = json.load(f)
     return map_dict
 
+def _traj_orientation_to_quat(orientation):
+    """trajectory_raw_detailed 的 orientation 兼容转换：原始数据为 4 元四元数
+    [x,y,z,w]，TravelUAV_memory 为 3 元欧拉角（xyz 序）——统一返回四元数。"""
+    if len(orientation) == 4:
+        return orientation
+    return R.from_euler('xyz', orientation).as_quat().tolist()
+
+
 def find_closest_area(coord, areas):
     def euclidean_distance(coord1, coord2):
         return np.sqrt(sum((np.array(coord1) - np.array(coord2)) ** 2))
@@ -126,27 +134,50 @@ class AirVLNENV:
         for merged_json in tqdm.tqdm(trajectorys_path):
             # merged_json = merged_json.replace('data6', 'data5') # it is a fix since the mark.json saved on data5
             path_parts = merged_json.strip('/').split('/')
-            map_name, seq_name = path_parts[-3], path_parts[-2]
+            seq_name = path_parts[-2]
+            # 地图名 = 相对 dataset_path 的首段目录：原始数据 map/episode/... 两层，
+            # 记忆数据 map/task/episode/... 三层——取 [-3] 会错拿任务目录名
+            map_name = os.path.relpath(merged_json, self.dataset_path).split('/')[0]
             if (len(self.activate_maps) > 0 and map_name not in self.activate_maps) or seq_name in skipped_trajectory_set:
                 continue
-            mark_json = merged_json.replace('merged_data.json', 'mark.json')
-            with open(mark_json, 'r') as f:
-                mark_json = json.load(f)
-                asset_name = mark_json['object_name']
-                object_position = mark_json['target']['position']
-                _, closest_area_info = find_closest_area(object_position, self.map_area_dict[map_name])
-                object_position = [closest_area_info[9], closest_area_info[10], closest_area_info[11]]
-                obj_pose = airsim.Pose(airsim.Vector3r(closest_area_info[9], closest_area_info[10], closest_area_info[11]), 
-                                airsim.Quaternionr(closest_area_info[13], closest_area_info[14], closest_area_info[15], closest_area_info[12]))
-                obj_scale = airsim.Vector3r(closest_area_info[17], closest_area_info[17], closest_area_info[17])
-                asset_name = closest_area_info[16]
+            # ---- TravelUAV_memory 多地标分支：objects_info.json 存在则走此路 ----
+            # （原流程无条件读 mark.json + spawn area，记忆数据两者皆无）
+            objects_info_json = merged_json.replace('merged_data.json', 'objects_info.json')
+            memory_objects = None
+            if os.path.exists(objects_info_json):
+                with open(objects_info_json, 'r') as f:
+                    objects_raw = [o for o in json.load(f) if o]
+                if objects_raw:
+                    memory_objects = [{
+                        'asset_name': o['asset'],
+                        'pose': airsim.Pose(
+                            airsim.Vector3r(o['pose']['position']['x'], o['pose']['position']['y'], o['pose']['position']['z']),
+                            airsim.Quaternionr(o['pose']['orientation']['x'], o['pose']['orientation']['y'],
+                                               o['pose']['orientation']['z'], o['pose']['orientation']['w']),
+                        ),
+                        'scale': airsim.Vector3r(1, 1, 1),
+                        'name': o['name'],
+                    } for o in objects_raw]
+            if memory_objects is None:
+                mark_json = merged_json.replace('merged_data.json', 'mark.json')
+                with open(mark_json, 'r') as f:
+                    mark_json = json.load(f)
+                    asset_name = mark_json['object_name']
+                    object_position = mark_json['target']['position']
+                    _, closest_area_info = find_closest_area(object_position, self.map_area_dict[map_name])
+                    object_position = [closest_area_info[9], closest_area_info[10], closest_area_info[11]]
+                    obj_pose = airsim.Pose(airsim.Vector3r(closest_area_info[9], closest_area_info[10], closest_area_info[11]),
+                                    airsim.Quaternionr(closest_area_info[13], closest_area_info[14], closest_area_info[15], closest_area_info[12]))
+                    obj_scale = airsim.Vector3r(closest_area_info[17], closest_area_info[17], closest_area_info[17])
+                    asset_name = closest_area_info[16]
             # patch for memory module
             instruction_units_json = merged_json.replace('merged_data.json', 'instruction_units.json')
             if os.path.exists(instruction_units_json):
                 with open(instruction_units_json, 'r') as f:
-                    instruction_units = json.load(f)
-                    instruction_units = [unit_str['environment'] for unit_str in instruction_units]
+                    instruction_units_raw = json.load(f)
+                    instruction_units = [unit_str['environment'] for unit_str in instruction_units_raw]
             else:
+                instruction_units_raw = None
                 instruction_units = None
             traj_info = {}
             frames = []
@@ -160,10 +191,24 @@ class AirVLNENV:
             traj_info['trajectory'] = frames
             traj_info['trajectory_dir'] = traj_dir
             traj_info['instruction'] = merged_data['conversations'][0]['value']
-            traj_info['object'] = {'pose': obj_pose, 'scale': obj_scale, 'asset_name': asset_name}
-            traj_info['object_position'] = object_position
+            # 注：完整指令实测 p99 ≈ 700 tokens，无截断且含动作语义，保持原样
+            if memory_objects is not None:
+                # 记忆数据：全部地标待 spawn；终点语义 = GT 轨迹终点
+                # （sequence≈末记忆点附近；PEA 返航=起点）。Dino 判停检测最后一个地标。
+                traj_info['objects'] = memory_objects
+                end_pos = frames[-1]['position']
+                traj_info['object'] = {
+                    'pose': memory_objects[-1]['pose'],
+                    'scale': memory_objects[-1]['scale'],
+                    'asset_name': memory_objects[-1]['asset_name'],
+                }
+                traj_info['object_position'] = [end_pos[0], end_pos[1], end_pos[2]]
+            else:
+                traj_info['object'] = {'pose': obj_pose, 'scale': obj_scale, 'asset_name': asset_name}
+                traj_info['object_position'] = object_position
             traj_info['length'] = len(frames)
             traj_info['instruction_units'] = instruction_units
+            traj_info['instruction_units_raw'] = instruction_units_raw  # 完整单元（含 traj_idx），供记忆点进度提示
             data.append(traj_info)
         random.setstate(old_state)      # Recover the state of the random generator
         return data
@@ -243,7 +288,12 @@ class AirVLNENV:
         self.update_measurements()
 
     def _setObjects(self, ):
-        objects_info = [item['object'] for item in self.batch]
+        # 记忆数据：整张地标列表（换 episode 时客户端会先清空旧资产）；
+        # 老数据无 objects 字段 → 保持单目标兼容
+        objects_info = [
+            item['objects'] if item.get('objects') is not None else [item['object']]
+            for item in self.batch
+        ]
         return self.simulator_tool.setObjects(objects_info)
     
     def _changeEnv(self, need_change: bool = True):
@@ -304,7 +354,7 @@ class AirVLNENV:
 
     def _setTrajectorys(self):
         start_position_list = [item['trajectory'][0]['position'] for item in self.batch]
-        start_rotation_list = [item['trajectory'][0]['orientation'] for item in self.batch]
+        start_rotation_list = [_traj_orientation_to_quat(item['trajectory'][0]['orientation']) for item in self.batch]
 
         # setpose
         poses = []

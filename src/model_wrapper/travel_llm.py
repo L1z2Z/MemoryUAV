@@ -14,6 +14,15 @@ class TravelModelWrapper(BaseModelWrapper):
         self.dino_moinitor = None
         self.model_args = model_args
         self.data_args = data_args
+        # 仅当 checkpoint 落盘的 config 自带 memory_type 时才传 slot_ids（走记忆分支）。
+        # 原始模型（无 memory_module 训练）误入记忆路径虽因 gate=0 数值恒等，
+        # 但属意外行为且白白维护 bank。读原始 config.json 而非内存 config——
+        # 模型 __init__ 会把默认值写回 config，无法区分"默认"与"显式训练过"。
+        try:
+            with open(os.path.join(model_args.model_name_or_path, "config.json")) as f:
+                self._ckpt_has_memory = "memory_type" in json.load(f)
+        except Exception:
+            self._ckpt_has_memory = False
 
     def _tokenize_instruction_units(self, instructions_units):
         """
@@ -100,10 +109,11 @@ class TravelModelWrapper(BaseModelWrapper):
         inputs_device["instructions_units"] = self._tokenize_instruction_units(
             batch["instructions_units"]
         )
-        inputs_device["slot_ids"] = torch.arange(len(episodes)).to(self.model.device)
-        inputs_device["slot_starts"] = torch.tensor(
-            [len(ep) == 1 for ep in episodes], dtype=torch.bool
-        ).to(self.model.device)
+        if getattr(self, "_ckpt_has_memory", False):
+            inputs_device["slot_ids"] = torch.arange(len(episodes)).to(self.model.device)
+            inputs_device["slot_starts"] = torch.tensor(
+                [len(ep) == 1 for ep in episodes], dtype=torch.bool
+            ).to(self.model.device)
         inputs_device["images"] = [item.to(self.model.device) for item in batch["images"]]
         inputs_device["historys"] = [
             item.to(device=self.model.device, dtype=self.model.dtype) for item in batch["historys"]

@@ -115,6 +115,9 @@ class ModelArguments:
     unit_embed_cache_path: Optional[str] = field(
         default=None
     )  # 离线 units 嵌入缓存（tools/precompute_unit_embeddings.py 生成）
+    episode_tail_steps: int = field(
+        default=0
+    )  # 合成尾巴：每 episode 末帧重复步数（教悬停，与 eval 静止终止配套；默认 0 兼容旧训练）
     vision_tower: Optional[str] = field(default=None)
     image_processor: Optional[str] = field(default=None)
     mm_vision_select_layer: Optional[int] = field(default=-1)  # default to the last layer
@@ -1175,12 +1178,13 @@ class EpisodeStepDataset(LazySupervisedDataset):
     而 schedule 里的 flat_idx 指向的是原始顺序。
     """
 
-    def __init__(self, list_data_dict, steps, tokenizer, data_args):
+    def __init__(self, list_data_dict, steps, tokenizer, data_args, attach_slots=True):
         self.dataset_path = data_args.dataset_path
         self.tokenizer = tokenizer
         self.list_data_dict = list_data_dict
         self.data_args = data_args
         self.steps = steps
+        self.attach_slots = attach_slots
 
     def __len__(self):
         return len(self.steps)
@@ -1189,13 +1193,18 @@ class EpisodeStepDataset(LazySupervisedDataset):
         frames = []
         for slot_id, flat_idx in self.steps[t]:
             item = self._build_frame_item(flat_idx)
-            item["slot_id"] = torch.tensor(slot_id)
+            if self.attach_slots:  # 无记忆基线（memory_mode=none）不注入槽位 → 走原始分支
+                item["slot_id"] = torch.tensor(slot_id)
             frames.append(item)
         return frames
 
 
-def build_episode_schedule(list_data_dict, num_slots, seed=0, rank=0, world_size=1):
-    """槽位池离线模拟 → List[List[(slot_id, flat_idx)]]，每个元素 = 一个训练 step"""
+def build_episode_schedule(list_data_dict, num_slots, seed=0, rank=0, world_size=1, tail_steps=0):
+    """槽位池离线模拟 → List[List[(slot_id, flat_idx)]]，每个元素 = 一个训练 step。
+
+    tail_steps > 0 时每个 episode 放完真实帧后，将其最后一帧（监督已是零位移——
+    frame==len 时 future 窗口为空）原地重复 tail_steps 步：教会模型"到达后悬停"，
+    与 eval 的静止终止判据（25 sub-frame ≈ 5 action）闭合 train/eval 分布缺口。"""
     rng = random.Random(seed)
     eps = {}  # 按 episode 分组，组内按 frame 升序
     for idx, e in enumerate(list_data_dict):
@@ -1210,11 +1219,16 @@ def build_episode_schedule(list_data_dict, num_slots, seed=0, rank=0, world_size
         step = []
         for s in range(num_slots):
             if slots[s] is None and queue:
-                slots[s] = [queue.popleft(), 0]  # 新 ep 原地顶入槽 s，其它槽不动
+                slots[s] = [queue.popleft(), 0, tail_steps]  # 新 ep 顶入：[ep, ptr, 尾巴余量]
             if slots[s] is not None:
-                ep, ptr = slots[s]
+                ep, ptr, tail_left = slots[s]
                 step.append((s, ep[1][ptr]))
-                slots[s] = [ep, ptr + 1] if ptr + 1 < len(ep[1]) else None  # 放完→槽清空
+                if ptr + 1 < len(ep[1]):
+                    slots[s] = [ep, ptr + 1, tail_left]
+                elif tail_left > 0:
+                    slots[s] = [ep, ptr, tail_left - 1]  # 合成尾巴：重复末帧
+                else:
+                    slots[s] = None  # 放完→槽清空
         if step:
             steps.append(step)
     # 方案A的实现简化：丢弃尾部不满 num_slots 的 step，保证行号恒等于槽号
@@ -1274,10 +1288,9 @@ class DataCollatorForSupervisedDataset(object):
         if "end" in instances[0]:
             batch["ends"] = torch.stack([instance["end"] for instance in instances]).squeeze()
 
-        # ---- 流式训练（group_by_episode）附加的槽位元信息 ----
-        if "slot_id" in instances[0]:
+        # ---- 流式训练（group_by_episode）附加的槽位元信息（无记忆基线不注入） ----
+        if self.attach_slots and "slot_id" in instances[0]:
             batch["slot_ids"] = torch.stack([instance["slot_id"] for instance in instances])
-        if "frame_num" in instances[0]:
             batch["slot_starts"] = torch.tensor(
                 [int(instance["frame_num"]) == 1 for instance in instances]
             )
@@ -1318,6 +1331,10 @@ class EpisodeStepCollator(DataCollatorForSupervisedDataset):
     """流式训练 collator：DataLoader(batch_size=1) 取出的是一个 step
     （帧字典的列表），平铺成单帧样本序列后复用帧级拼批逻辑。"""
 
+    def __init__(self, tokenizer, attach_slots=True):
+        super().__init__(tokenizer=tokenizer)
+        self.attach_slots = attach_slots
+
     def __call__(self, batch_of_steps: Sequence[Sequence[Dict]]) -> Dict[str, torch.Tensor]:
         instances = [frame for step in batch_of_steps for frame in step]
         return super().__call__(instances)
@@ -1327,6 +1344,8 @@ def make_supervised_data_module(
     tokenizer: transformers.PreTrainedTokenizer,
     data_args,
     training_args=None,
+    memory_enabled: bool = True,
+    tail_steps: int = 0,
 ) -> Dict:
     """Make dataset and collator for supervised fine-tuning."""
     if training_args is not None and getattr(training_args, "group_by_episode", False):
@@ -1340,6 +1359,7 @@ def make_supervised_data_module(
             seed=training_args.seed,
             rank=rank,
             world_size=world_size,
+            tail_steps=tail_steps,
         )
         # DDP：各 rank 的 episode 分片帧数不同 → 步数不同，对齐到全局最小，
         # 否则 allreduce 时快的 rank 会永远等待慢的 rank（训练挂死）。
@@ -1352,8 +1372,9 @@ def make_supervised_data_module(
             f"[episode-stream] rank={rank}/{world_size}, slots={num_slots}, "
             f"steps={len(steps)}, frames={num_frames}"
         )
-        train_dataset = EpisodeStepDataset(list_data_dict, steps, tokenizer, data_args)
-        data_collator = EpisodeStepCollator(tokenizer=tokenizer)
+        train_dataset = EpisodeStepDataset(list_data_dict, steps, tokenizer, data_args,
+                                           attach_slots=memory_enabled)
+        data_collator = EpisodeStepCollator(tokenizer=tokenizer, attach_slots=memory_enabled)
     else:
         train_dataset = LazySupervisedDataset(
             tokenizer=tokenizer, data_path=data_args.data_path, data_args=data_args
@@ -1629,6 +1650,11 @@ def train():
         for name, p in model.get_model().named_parameters():
             if "vlm_att" in name:
                 p.requires_grad = False
+        # smarter_tokenizer_and_embedding_resize（在全部 freeze 逻辑之后调用）会把
+        # embed_tokens/lm_head 重新置为 requires_grad=True（各 131M，无声混入训练）。
+        model.get_input_embeddings().weight.requires_grad = False
+        if hasattr(model, "lm_head") and model.lm_head.weight is not model.get_input_embeddings().weight:
+            model.lm_head.weight.requires_grad = False
 
     if training_args.bits in [4, 8]:
         from peft.tuners.lora import LoraLayer
@@ -1645,7 +1671,9 @@ def train():
                         module = module.to(torch.bfloat16)
 
     data_module = make_supervised_data_module(
-        tokenizer=tokenizer, data_args=data_args, training_args=training_args
+        tokenizer=tokenizer, data_args=data_args, training_args=training_args,
+        memory_enabled=model_args.memory_mode not in (None, "none"),
+        tail_steps=model_args.episode_tail_steps,
     )
 
     if model_args.tune_waypoint_predictor:

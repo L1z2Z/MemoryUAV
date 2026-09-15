@@ -42,6 +42,28 @@ def scan_task(root_dir: str, scene: str, task: str):
             continue
         ep_dir = os.path.join(task_dir, name)
 
+        # 完整性门槛：训练/评测实际消费的两个文件必须齐全，缺一不写入划分
+        # （曾发生：valset 含缺 merged_data 的 episode → eval 运行中 FileNotFoundError）
+        merged_path = os.path.join(ep_dir, "merged_data.json")
+        units_path = os.path.join(ep_dir, "instruction_units.json")
+        if not os.path.isfile(merged_path) or not os.path.isfile(units_path):
+            miss = []
+            if not os.path.isfile(merged_path):
+                miss.append("merged_data.json")
+            if not os.path.isfile(units_path):
+                miss.append("instruction_units.json")
+            print(
+                f"[剔除] 跳过 {scene}/{task}/{name}：缺 {'+'.join(miss)}",
+                file=sys.stderr,
+            )
+            continue
+        rgb_path = os.path.join(ep_dir, "rgb_imgs.tensor")
+        if not os.path.isfile(rgb_path):
+            print(
+                f"[警告] {scene}/{task}/{name}：缺 rgb_imgs.tensor（训练需要，eval 不需要）",
+                file=sys.stderr,
+            )
+
         traj_json = os.path.join(ep_dir, "trajectory", "trajectory.json")
         if not os.path.isfile(traj_json):
             print(
@@ -58,17 +80,15 @@ def scan_task(root_dir: str, scene: str, task: str):
             )
             continue
 
-        # 一致性校验（merged_data.json 尚未生成时跳过）
-        merged_path = os.path.join(ep_dir, "merged_data.json")
-        if os.path.isfile(merged_path):
-            with open(merged_path, "r") as f:
-                merged_len = len(json.load(f)["trajectory"])
-            if merged_len != num_frames:
-                print(
-                    f"[警告] {scene}/{task}/{name}: merged_data trajectory 长度 {merged_len} "
-                    f"!= trajectory.json 长度 {num_frames}（训练读 merged_data，请核对）",
-                    file=sys.stderr,
-                )
+        # 一致性校验（merged_data.json 已由上方门槛保证存在）
+        with open(merged_path, "r") as f:
+            merged_len = len(json.load(f)["trajectory"])
+        if merged_len != num_frames:
+            print(
+                f"[警告] {scene}/{task}/{name}: merged_data trajectory 长度 {merged_len} "
+                f"!= trajectory.json 长度 {num_frames}（训练读 merged_data，请核对）",
+                file=sys.stderr,
+            )
 
         episodes.append((f"{scene}/{task}/{name}/merged_data.json", num_frames))
     return episodes

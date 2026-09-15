@@ -17,7 +17,7 @@ deepspeed \
     $model_dir/llamavid/train/train_uav/train_uav_notice.py \
     --data_path $root_dir/data_memory/memory_dataset/sequence+pea/trainset.json \
     --dataset_path /data6/shared/TravelUAV_memory/ \
-    --output_dir /data2/shared/xrf/TravelUAV/workdirs/key_frame_hidden_states--TravelUAV_memory--memory_module_waypoint_predictor \
+    --output_dir /data2/shared/xrf/TravelUAV/workdirs/key_frame_hidden_states--TravelUAV_memory--memory_module_waypoint_predictor_v2 \
     --deepspeed $model_dir/scripts/zero2_offload.json \
     --model_name_or_path /data2/shared/xrf/TravelUAV/workdirs/every_frame_hidden_states--TravelUAV--memory_module \
     --version imgsp_uav \

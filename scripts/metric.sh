@@ -5,11 +5,11 @@
 # PATH_TYPE_LIST="full easy hard" # full easy hard
 
 ROOT_DIR='/home/hhl/TravelUAV/TravelUAV'
-ANALYSIS_LIST="/data2/shared/xrf/TravelUAV/eval_results/every_frame_waypoint_feat--TravelUAV--memory_module"
+ANALYSIS_LIST="/data2/shared/xrf/TravelUAV/eval_results/memory_sequence/key_frame_v2_fixed_tiny_diff"
 PATH_TYPE_LIST="full easy hard"
 
 # CUDA_VISIBLE_DEVICES=0 python3 ./AirVLN/utils/metric.py \
-CUDA_VISIBLE_DEVICES=1 python3 /home/hhl/TravelUAV/TravelUAV/utils/metric.py \
+CUDA_VISIBLE_DEVICES=7 python3 /home/hhl/TravelUAV/TravelUAV/utils/metric.py \
     --root_dir $ROOT_DIR \
     --analysis_list $ANALYSIS_LIST \
     --path_type_list $PATH_TYPE_LIST
