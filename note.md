@@ -175,3 +175,5 @@ every_frame_waypoint_feat--TravelUAV--memory_module 训练时没有冻结 mm_pro
   2. B2 训练完成后 eval 前需要 merge LoRA（到时候找我了）
 
   下一步就绪的操作：等 key_frame 训完 → 跑 B2/B1 基线 → eval_memory_sequence.sh 正式跑 sequence（30 episodes）→ memory_metric.sh 出第一份记忆指标表。
+
+************************************************************************************************************************************  

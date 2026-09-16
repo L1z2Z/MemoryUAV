@@ -104,6 +104,8 @@ class LlavaLlamaAttForCausalLM(LlamaUAVForCausalLM, LLaMAVIDMetaForCausalLM):
         # key_frame 额外损失权重（λ1 软门控 BCE / λ2 单元对齐 InfoNCE）
         self.gate_loss_weight = model_args.get("gate_loss_weight", 0.5)
         self.align_loss_weight = model_args.get("align_loss_weight", 0.5)
+        # mp 决策帧 waypoint loss 加权（1=不加权旧行为；记忆任务用 10）
+        self.mp_loss_boost = model_args.get("mp_loss_boost", 1.0)
 
         # 训练侧：from_pretrained 传 kwarg 优先；eval 侧：从 checkpoint config 恢复
         # （老 checkpoint config 无此字段 → 默认 waypoint_feat，走原分支，行为不变）
@@ -113,12 +115,22 @@ class LlavaLlamaAttForCausalLM(LlamaUAVForCausalLM, LLaMAVIDMetaForCausalLM):
         memory_mode = model_args.get("memory_mode") or getattr(
             config, "memory_mode", "every_frame"
         )
+        memory_gate_init = model_args.get("memory_gate_init")
+        if memory_gate_init is None:
+            memory_gate_init = getattr(config, "memory_gate_init", 0.0)
+        gt_bank_ratio_floor = model_args.get("gt_bank_ratio_floor")
+        if gt_bank_ratio_floor is None:
+            gt_bank_ratio_floor = getattr(config, "gt_bank_ratio_floor", 0.0)
         config.memory_type = memory_type  # 写回 config，随 checkpoint 落盘供 eval 重建
         config.memory_mode = memory_mode
+        config.memory_gate_init = memory_gate_init
+        config.gt_bank_ratio_floor = gt_bank_ratio_floor
         self.memory_module = MemorySmall(
             memory_type=memory_type,
             mode=memory_mode,
             batch_size=self.batch_size,
+            gate_init=memory_gate_init,
+            gt_bank_ratio_floor=gt_bank_ratio_floor,
         )
 
         # Initialize weights and apply final processing
@@ -234,6 +246,9 @@ class LlavaLlamaAttForCausalLM(LlamaUAVForCausalLM, LLaMAVIDMetaForCausalLM):
         unit_ids: Optional[
             List[Optional[int]]
         ] = None,  # [B] 当前帧对应的unit下标(非mp帧则为None)
+        gate_targets: Optional[
+            torch.Tensor
+        ] = None,  # [B] 软门控目标（mp=1，邻域 0.5/0.6/0.4/0.2；None 则用 is_mp）
     ) -> Union[Tuple, CausalLMOutputWithPastUAV]:
         # import pdb; pdb.set_trace()
         output_attentions = (
@@ -381,7 +396,9 @@ class LlavaLlamaAttForCausalLM(LlamaUAVForCausalLM, LLaMAVIDMetaForCausalLM):
 
                 fused_wp = self.memory_module.integrate_memory(raw_wp)
                 predicted_waypoints = self.forward_waypoint(fused_wp)
-                self.memory_module.store_memory(obs_hidden_states, torch.sigmoid(gate_logits))
+                self.memory_module.store_memory(
+                    obs_hidden_states, torch.sigmoid(gate_logits), is_mp=is_mp
+                )  # is_mp 仅用于 GT bank 写入
 
                 # 额外损失，训练时且带 mp 标签时才有
                 if is_mp is not None:
@@ -395,8 +412,9 @@ class LlavaLlamaAttForCausalLM(LlamaUAVForCausalLM, LLaMAVIDMetaForCausalLM):
                     )  # [B]
                     if units_mask.any():
                         aux_gate_loss = self.memory_module.gate_loss(
-                            gate_logits[units_mask], is_mp[units_mask]
-                        )
+                            gate_logits[units_mask],
+                            (gate_targets if gate_targets is not None else is_mp)[units_mask],
+                        )  # 软目标：mp=1，邻域 0.5/0.6/0.4/0.2
                     if unit_ids is not None:
                         # 注意保留行→槽位映射（当前 slot_ids 恒为 [0..B-1]，两者恰好相等）
                         aux_align_loss = self.memory_module.alignment_loss(
@@ -518,12 +536,22 @@ class LlavaLlamaAttForCausalLM(LlamaUAVForCausalLM, LLaMAVIDMetaForCausalLM):
         if waypoints is not None:
             predicted_waypoints = predicted_waypoints.float()
             if self.use_angle_and_norm_loss:
-                waypoint_loss = self.waypoint_loss_scale * self.waypoints_loss_func(
-                    predicted_waypoints[:, 3], waypoints[:, 3]
-                )
-                angle_loss = self.waypoint_loss_scale * self.angle_loss_func(
-                    predicted_waypoints[:, :3], waypoints[:, :3]
-                )
+                if is_mp is not None and self.mp_loss_boost != 1.0:
+                    # mp 决策帧加权：记忆需求集中在决策点（is_mp 来自数据的 mp 标注）
+                    w = is_mp.to(predicted_waypoints.dtype) * (self.mp_loss_boost - 1.0) + 1.0
+                    scale_row = (predicted_waypoints[:, 3] - waypoints[:, 3]).abs()
+                    cos_row = 1 - F.cosine_similarity(
+                        predicted_waypoints[:, :3], waypoints[:, :3], dim=-1
+                    )
+                    waypoint_loss = self.waypoint_loss_scale * (scale_row * w).mean()
+                    angle_loss = self.waypoint_loss_scale * (cos_row * w).mean()
+                else:
+                    waypoint_loss = self.waypoint_loss_scale * self.waypoints_loss_func(
+                        predicted_waypoints[:, 3], waypoints[:, 3]
+                    )
+                    angle_loss = self.waypoint_loss_scale * self.angle_loss_func(
+                        predicted_waypoints[:, :3], waypoints[:, :3]
+                    )
                 loss = waypoint_loss + angle_loss
             else:
                 loss = self.waypoint_loss_scale * self.waypoints_loss_func(

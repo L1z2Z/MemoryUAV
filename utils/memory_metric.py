@@ -8,8 +8,10 @@ TravelUAV_memory 记忆基准的过程性评测指标（独立于旧 metric.sh �
 - CE（Counting Error，counting 任务）：停止位置落在某 landmark 半径内时
   CE = |所在编号 - 目标编号|；否则 CE = CE_max(=10)。同时输出 MAE、符号化均值、
   完全正确率。目标编号从指令文本数字解析。
-- SRR / BRD（PEA）：回访目标 = GT 轨迹起点（返航设计）。SRR = 进入起点半径的
-  episode 比例；BRD = 全程离起点的最近距离（连续量）。
+- SRR（PEA）：回访目标 = GT 轨迹末点（任务语义：先按序到访 mp1..mpK，再返回指令
+  描述的某个中途 mp——GT 路径为 1..K→…→该点，末点即回访点）。SRR = eval 飞行路径
+  **最后一个记录点**是否落在回访点半径内。
+- final_dist（PEA）：仅统计未成功回访的 episode（成功回访记 0）。
 - nDTW：飞行路径 vs GT 轨迹的规整相似度（标准 VLN 指标，稠密几何锚）。
 
 输入：eval 结果目录（每 episode 一个子目录，log/*.json 含逐 sub-frame 位置）
@@ -170,13 +172,16 @@ def metrics_counting(flown, gt, radius):
 
 
 def metrics_pea(flown, gt, radius):
-    """回访目标 = GT 轨迹起点（返航设计）"""
-    start = gt["traj"][0]
-    d = np.linalg.norm(flown - start, axis=-1)
+    """回访目标 = GT 轨迹末点（= 指令描述的中途记忆点）。
+
+    SRR：飞行路径最后一个记录点是否落在回访点半径内。
+    final_dist：成功回访记 0（只在失败项上体现距离，避免与成功率混淆）。"""
+    target = gt["traj"][-1]
+    d_final = float(np.linalg.norm(flown[-1] - target))
+    success = d_final < radius
     return {
-        "BRD": float(d.min()),
-        "SRR": float(d.min() < radius),
-        "final_dist": float(d[-1]),
+        "SRR": float(success),
+        "final_dist": 0.0 if success else d_final,
     }
 
 

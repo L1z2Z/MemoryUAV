@@ -269,7 +269,7 @@ def preprocess_multimodal(
     return sources
 
 
-HISTORY_WINDOW = 50  # prompt 中 history waypoint 的最大帧数（与训练侧 train_uav_notice 一致）
+HISTORY_WINDOW = 50  # 默认值；可被 CLI --history_window 覆盖（nohist 模型 eval 置 1）
 
 
 def rotation_matrix_from_vector(x, y):
@@ -332,8 +332,9 @@ def prepare_data_to_inputs(
             continue
         deltas.append((np.array(source["sensors"]["state"]["position"]) - pos))
     history_waypoint = np.array([(rot.T @ delta) for delta in deltas])
-    # 50 帧滑动窗口（末尾=当前位置）——与训练侧同参，防 prompt 随 episode 线性膨胀
-    history_waypoint = history_waypoint[-HISTORY_WINDOW:]
+    # 滑动窗口（末尾=当前位置）——与训练侧同参；CLI --history_window 覆盖
+    from src.common.param import args as _cli_args
+    history_waypoint = history_waypoint[-int(getattr(_cli_args, "history_window", HISTORY_WINDOW)) :]
     rotation_to_target = None
 
     target_point = np.array(rot.T @ (target_point - pos))

@@ -13,6 +13,8 @@ class MemorySmall(nn.Module):
         embed_dim: int = 4096,
         memory_size: int = 1000,
         align_dim: int = 256,
+        gate_init: float = 0.0,
+        gt_bank_ratio_floor: float = 0.0,
     ):
         """
         memory_type: "waypoint_feat", "hidden_states"
@@ -38,7 +40,9 @@ class MemorySmall(nn.Module):
             embed_dim=embed_dim, num_heads=8, dropout=0.1, batch_first=True
         )
 
-        self.gate = nn.Parameter(torch.zeros(1))
+        # gate 暖初始化：零初始化会让 β/γ 梯度∝gate、gate 梯度∝检索有用性，
+        # 双向死锁（实测训完 gate≈-0.002 记忆形同虚设）。0.05 打破自举。
+        self.gate = nn.Parameter(torch.full((1,), gate_init))
 
         if self.mode == "key_frame":
             self.align_dim = align_dim
@@ -56,6 +60,12 @@ class MemorySmall(nn.Module):
                 None
             ] * batch_size
             self.log_eps = 1e-6
+            # GT 记忆库（teacher forcing→scheduled sampling 退火）：
+            # 仅 is_mp 帧写入；融合侧先在干净 GT 库上学检索，随训练退火到
+            # 混合/自库（防训测分布漂移）。比例由 trainer 每步注入。
+            self.bank_gt: List[Optional[torch.Tensor]] = [None] * batch_size
+            self.gt_bank_ratio = 0.0
+            self.gt_bank_ratio_floor = gt_bank_ratio_floor
 
     # ---------------- key_frame：单元缓存与门控 ----------------
 
@@ -104,8 +114,11 @@ class MemorySmall(nn.Module):
         if self.mode == "key_frame":
             self.bank_scores[slot_id] = None
             self.encoded_instructions_units[slot_id] = None
+            self.bank_gt[slot_id] = None
 
-    def store_memory(self, memory: torch.Tensor, w: Optional[torch.Tensor] = None) -> None:
+    def store_memory(
+        self, memory: torch.Tensor, w: Optional[torch.Tensor] = None, is_mp: Optional[torch.Tensor] = None
+    ) -> None:
         if self.memory_type == "waypoint_feat":
             assert memory.dim() == 2, "waypoint_feat should be of shape [B, D]"
             memory = memory.unsqueeze(1).detach()  # [B, 1, D]
@@ -141,17 +154,25 @@ class MemorySmall(nn.Module):
                 else:
                     self.bank[i] = torch.cat([self.bank[i], memory[i : i + 1]], dim=0)
                     self.bank_scores[i] = torch.cat([self.bank_scores[i], scores[i : i + 1]], dim=0)
+                # GT bank：只有 mp 帧写入（融合侧的干净参照系；自库仍全帧存储）
+                if is_mp is not None and bool(is_mp[i].item()):
+                    gt_i = memory[i : i + 1]
+                    self.bank_gt[i] = (
+                        gt_i if self.bank_gt[i] is None else torch.cat([self.bank_gt[i], gt_i], dim=0)
+                    )
 
         else:
             raise NotImplementedError("Not implemented for this mode of memory")
 
-    def _frame_bias(self, slot: int) -> Optional[torch.Tensor]:
+    def _frame_bias(
+        self, slot: int, bank_override: Optional[torch.Tensor] = None
+    ) -> Optional[torch.Tensor]:
         """key_frame 检索偏置（逐帧，[T]）：β·max_u cos(W_mem·mem_t, W_unit·unit_u) + γ·log(w_t)。
 
         W_mem/W_unit 是当前步参数作用于 detach 的 bank 内容/unit 嵌入——投影本身可微，
         由 waypoint loss 经偏置路径端到端训练。无 units 时对齐项为 0。
         """
-        bank = self.bank[slot]
+        bank = bank_override if bank_override is not None else self.bank[slot]
         frame_mean = bank.mean(dim=1)  # [T, D]（waypoint_feat 的 N=1 时即本身）
         units = self.encoded_instructions_units[slot]
         bias = None
@@ -164,7 +185,10 @@ class MemorySmall(nn.Module):
                 .values
             )  # [T]
             bias = self.align_scale * align  # β=0 时数值恒等，但梯度照常流向 β/W_*
-        logw = torch.log(self.bank_scores[slot] + self.log_eps)
+        if bank_override is not None:
+            logw = torch.zeros(bank.shape[0], device=bank.device, dtype=bank.dtype)  # GT 库 w≡1
+        else:
+            logw = torch.log(self.bank_scores[slot] + self.log_eps)
         bias = self.w_scale * logw if bias is None else bias + self.w_scale * logw
         return bias
 
@@ -172,17 +196,27 @@ class MemorySmall(nn.Module):
         assert working_memory.dim() == 2, "working_memory should be of shape [B, D]"
         q = working_memory.unsqueeze(1)
         fused_list = []
+        use_gt = (
+            self.mode == "key_frame"
+            and getattr(self, "gt_bank_ratio", 0.0) > 0
+            and torch.rand((), device=working_memory.device).item() < self.gt_bank_ratio
+        )  # 退火期：整步同选（避免同 batch 行内语义不一致）
         for i in range(self.batch_size):
-            if self.bank[i] is None:
+            bank_i = self.bank[i]
+            bank_override = None
+            if use_gt and getattr(self, "bank_gt", None) is not None and self.bank_gt[i] is not None:
+                bank_i = self.bank_gt[i]
+                bank_override = bank_i
+            if bank_i is None:
                 fused_list.append(q[i : i + 1])
             else:
                 q_i = q[i : i + 1]  # [1, 1, D]
-                kv = self.bank[i].reshape(
+                kv = bank_i.reshape(
                     1, -1, q_i.size(-1)
                 )  # [1, num_frames, D] or [1, num_frames * N, D]
                 attn_mask = None
                 if self.mode == "key_frame":
-                    frame_bias = self._frame_bias(i)  # [T] 或 None
+                    frame_bias = self._frame_bias(i, bank_override=bank_override)  # [T] 或 None
                     if frame_bias is not None:
                         n_tokens = kv.shape[1] // frame_bias.shape[0]  # N：每帧 token 数
                         # 逐帧偏置扩展到逐 token（float attn_mask 加性，[L=1, S]，全 head 均匀）

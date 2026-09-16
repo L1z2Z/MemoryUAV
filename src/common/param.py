@@ -68,6 +68,9 @@ class CommonArguments:
     # 不碰 prompt（与 always_help/use_gt 的任务级提示正交）；默认关以保持可比
     avoidance_help: bool = field(default=False)
     memory_help_radius: float = field(default=15.0)
+    # eval 侧 history 帧窗口（50=旧行为；1=只留当前位置——与训练侧 --history_window 配套，
+    # nohist 模型 eval 必须置 1，否则 train/eval 不一致）
+    history_window: int = field(default=50)
 
     dataset_path: Optional[str] = field(default=None)
     eval_json_path: Optional[str] = field(default=None)

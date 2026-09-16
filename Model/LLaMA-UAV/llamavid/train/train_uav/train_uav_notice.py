@@ -95,7 +95,7 @@ def waypoint2angle(waypoints):
     return np.array(angle_and_norm)
 
 
-HISTORY_WINDOW = 50  # prompt 中 history waypoint 的最大帧数（与 eval 侧 travel_util 一致）。
+HISTORY_WINDOW = 50  # 默认值；train() 启动时用 --history_window 覆盖（1=只留当前位置）
 # 记忆 episode 最长 ~900 帧，全量 history 会让 prompt 随进度线性膨胀到 1500+ tokens
 # （激活峰值随 episode 深度翻倍 = 反复 OOM 的根因），窗口化后 prompt 恒定 ~680 tokens。
 
@@ -118,6 +118,18 @@ class ModelArguments:
     episode_tail_steps: int = field(
         default=0
     )  # 合成尾巴：每 episode 末帧重复步数（教悬停，与 eval 静止终止配套；默认 0 兼容旧训练）
+    mp_loss_boost: float = field(
+        default=1.0
+    )  # mp 决策帧 waypoint loss 加权（1=不加权；记忆需求集中在决策帧，10 放大任务信号）
+    memory_gate_init: float = field(
+        default=0.0
+    )  # 融合门暖初始化（0=恒等起步的旧行为；0.05 打破零梯度自举）
+    gt_bank_ratio_floor: float = field(
+        default=0.0
+    )  # GT bank 退火地板（0=纯自库旧行为；0.3 = 训练全程保留三成 GT 库检索）
+    history_window: int = field(
+        default=50
+    )  # prompt 中 history 帧窗口（50=旧行为；1=只留当前位置=无轨迹记忆泄漏）
     vision_tower: Optional[str] = field(default=None)
     image_processor: Optional[str] = field(default=None)
     mm_vision_select_layer: Optional[int] = field(default=-1)  # default to the last layer
@@ -946,6 +958,17 @@ class LazySupervisedDataset(Dataset):
                 if u.get("traj_idx") == traj_row:
                     is_mp, unit_id = 1, uid
                     break
+            # 软门控目标（时间标签平滑）：mp=1；mp 后一帧 0.5；mp 前 1/2/3 帧 0.6/0.4/0.2
+            gate_target = float(is_mp)
+            mp_rows = {u["traj_idx"] for u in instruction_units if u.get("traj_idx") is not None}
+            if traj_row + 1 in mp_rows:
+                gate_target = max(gate_target, 0.6)
+            elif traj_row + 2 in mp_rows:
+                gate_target = max(gate_target, 0.4)
+            elif traj_row + 3 in mp_rows:
+                gate_target = max(gate_target, 0.2)
+            if traj_row - 1 in mp_rows:
+                gate_target = max(gate_target, 0.5)
 
         # 注：实测完整指令 p99 prompt ≈ 700 tokens < model_max_length 2048，
         # 无截断，且含动作/转向语义（units 的 environment 串只有地标描述），
@@ -1148,6 +1171,7 @@ class LazySupervisedDataset(Dataset):
             )  # 流式训练：frame==1 → 该槽位换新 episode
             if units_text is not None:
                 data_dict["is_mp"] = torch.tensor(float(is_mp)).view(-1)
+                data_dict["gate_target"] = torch.tensor(gate_target).view(-1)  # 软门控目标
                 data_dict["unit_id"] = unit_id  # int 或 None（非 mp 帧）
                 data_dict["units_text"] = units_text  # List[str]（unit['environment']）
 
@@ -1299,6 +1323,9 @@ class DataCollatorForSupervisedDataset(object):
         if "units_text" in instances[0] and instances[0]["units_text"] is not None:
             batch["is_mp"] = torch.tensor(
                 [float(instance["is_mp"]) for instance in instances]
+            )
+            batch["gate_targets"] = torch.tensor(
+                [float(instance["gate_target"]) for instance in instances]
             )
             batch["unit_ids"] = [instance["unit_id"] for instance in instances]
             batch["instructions_units"] = self._tokenize_units(
@@ -1467,6 +1494,9 @@ def train():
             scaling_factor = float(math.ceil(training_args.model_max_length / orig_ctx_len))
             config.rope_scaling = {"type": "linear", "factor": scaling_factor}
 
+    global HISTORY_WINDOW
+    HISTORY_WINDOW = model_args.history_window  # 数据窗口在 worker fork 前生效
+
     model = LlavaLlamaAttForCausalLM.from_pretrained(
         model_args.model_name_or_path,
         use_angle_and_norm_loss=model_args.use_angle_and_norm_loss,
@@ -1475,11 +1505,24 @@ def train():
         memory_mode=model_args.memory_mode,
         gate_loss_weight=model_args.gate_loss_weight,
         align_loss_weight=model_args.align_loss_weight,
+        mp_loss_boost=model_args.mp_loss_boost,
+        memory_gate_init=model_args.memory_gate_init,
+        gt_bank_ratio_floor=model_args.gt_bank_ratio_floor,
         config=config,
         cache_dir=training_args.cache_dir,
         **bnb_model_from_pretrained_args,
     )
     model.config.use_cache = False
+
+    # gate 热启动：底座 checkpoint（baseline_B2-merged 等）残留的 gate=0 会在
+    # from_pretrained 时覆盖构造期 gate_init，训练侧加载后显式重置。
+    # eval 侧读训练后 checkpoint（gate 随训练落盘），不走此分支。
+    if model_args.tune_memory_module and model_args.memory_mode == "key_frame":
+        rank0_print(
+            f"[gate-init] 重置 memory_module.gate: "
+            f"{model.memory_module.gate.item():.4f} -> {model_args.memory_gate_init}"
+        )
+        model.memory_module.gate.data.fill_(float(model_args.memory_gate_init))
 
     # 离线 units 嵌入缓存：命中则训练步内无需跑 7B 前向（省时 + 显存友好）
     if model_args.unit_embed_cache_path and os.path.exists(model_args.unit_embed_cache_path):

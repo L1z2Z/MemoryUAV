@@ -787,6 +787,24 @@ class LLaVATrainer(Trainer):
             loss_mb = smp_forward_backward(model, inputs, self.args.gradient_accumulation_steps)
             return loss_mb.reduce_mean().detach().to(self.args.device)
 
+        # GT bank 退火（scheduled sampling）：从 100% GT 库线性退火到 floor。
+        # 融合侧先在干净 GT 库学检索，逐渐混入模型自筛选库，防训测漂移。
+        core = (
+            model.module
+            if (not hasattr(model, "memory_module") and hasattr(model, "module"))
+            else model
+        )
+        _mm = getattr(core, "memory_module", None)
+        if (
+            _mm is not None
+            and getattr(_mm, "mode", "") == "key_frame"
+            and getattr(_mm, "gt_bank_ratio_floor", 0.0) > 0
+        ):
+            _prog = self.state.global_step / max(self.state.max_steps, 1)
+            _mm.gt_bank_ratio = max(
+                _mm.gt_bank_ratio_floor, 1.0 - (1.0 - _mm.gt_bank_ratio_floor) * _prog
+            )
+
         with self.compute_loss_context_manager():
             # import ipdb;ipdb.set_trace()
             loss, outputs = self.compute_loss(model, inputs, return_outputs=True)
@@ -959,17 +977,31 @@ class LLaVATrainer(Trainer):
                         "weight_decay": 0.0,
                     },
                 ]
-                for _key in lr_multi_dict:
+                # 前缀冲突：长前缀优先，已入组的参数不再进父前缀组
+                # （"memory_module.gate" ⊂ "memory_module" 不加防护会重复重复入组）
+                _assigned = set()
+                for _key in sorted(lr_multi_dict, key=len, reverse=True):
                     _key_decay = [
                         p
                         for n, p in opt_model.named_parameters()
-                        if (n in decay_parameters and p.requires_grad and _key in n)
+                        if (
+                            n in decay_parameters
+                            and p.requires_grad
+                            and _key in n
+                            and id(p) not in _assigned
+                        )
                     ]
                     _key_no_decay = [
                         p
                         for n, p in opt_model.named_parameters()
-                        if (n not in decay_parameters and p.requires_grad and _key in n)
+                        if (
+                            n not in decay_parameters
+                            and p.requires_grad
+                            and _key in n
+                            and id(p) not in _assigned
+                        )
                     ]
+                    _assigned.update(id(p) for p in _key_decay + _key_no_decay)
                     if len(_key_decay) > 0:
                         optimizer_grouped_parameters.append(
                             {
