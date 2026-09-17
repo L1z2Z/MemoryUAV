@@ -21,7 +21,8 @@ class MemorySmall(nn.Module):
         mode: "every_frame", "key_frame"
 
         key_frame 模式（软门控 + 单元条件化检索，方案见 ~/silly-crafting-dove.md）：
-        - 每存一帧带软门控权重 w = σ(scorer(obs_mean, instr_emb))，用 mp 标注做 BCE 监督
+        - 每存一帧带软门控权重 w = σ(scorer(obs_mean, instr_emb) + λ·max_u align)，
+          align 为当前帧均值与各 unit 的对齐分，用 mp 标注（软目标）做 BCE 监督
         - 检索时注意力 logits 加偏置 β·align + γ·log(w)，align 为该帧与任一 instruction
           unit 的对齐分（InfoNCE 辅助损失训练对齐空间）
         - β/γ 初始化为 0：key_frame 起步行为与 every_frame 完全一致（恒等初始化）
@@ -54,6 +55,13 @@ class MemorySmall(nn.Module):
             # 检索偏置强度 β（对齐分）、γ（门控权重），零初始化保证起步恒等
             self.align_scale = nn.Parameter(torch.zeros(1))
             self.w_scale = nn.Parameter(torch.zeros(1))
+            # 门控对齐证据强度 λ：scorer 输入含全 unit 均值（episode 内逐帧恒定，
+            # 无逐帧判别力——v1/v2 实测 BCE 只能学出类先验、gate_loss 卡 ~2.1）。
+            # λ·max_align 补上"当前帧 ↔ 各 unit"的逐帧证据（与 _frame_bias 同一
+            # 投影空间），BCE 由此也给 W_mem/W_unit 稠密逐帧监督。init 4.0 非 0，
+            # 避免再引入自举死角；旧 checkpoint 无此键 → 加载警告后按 4.0 重建，
+            # 不影响 every_frame 老模型（不进此分支）。
+            self.align_gate_scale = nn.Parameter(torch.full((1,), 4.0))
             # 每槽位的门控分数（随 bank 平行增长，detach）与缓存的 unit 嵌入
             self.bank_scores: List[Optional[torch.Tensor]] = [None] * batch_size
             self.encoded_instructions_units: List[Optional[List[torch.Tensor]]] = [
@@ -84,10 +92,14 @@ class MemorySmall(nn.Module):
 
     def compute_gate(self, obs: torch.Tensor, slot_ids: List[int]) -> torch.Tensor:
         """
-        软门控 logit: σ(scorer([obs_mean; instr_emb]))。
+        软门控 logit: scorer([obs_mean; instr_emb]) + λ·max_u align(obs_mean, unit_u)。
 
-        obs: [B, n, D]（当前帧 obs hidden states, 带梯度——scorer 由 BCE 训练）
-        返回 logits [B]；无 units 的槽位返回大正数(σ→1, w 中性, log w ≈ 0 不偏置检索）。
+        对齐项是判别主力：instr_emb 是全 unit 均值、episode 内逐帧恒定，无法区分
+        "当前帧是哪个 unit 的记忆点"；max 对齐分（与 _frame_bias / alignment_loss
+        同一投影空间）补上逐帧↔逐 unit 证据。obs_mean 池化只保留场景 gist——记忆
+        模块只做回忆偏置不做感知（完整 token 级观测走主路径），gist 粒度够用。
+        obs: [B, n, D]（带梯度——scorer/λ/W_* 由 BCE + waypoint loss 训练）
+        返回 logits [B]；无 units 槽位返回大正数(σ→1, w 中性, log w ≈ 0 不偏置检索）。
         """
         assert self.mode == "key_frame"
         logits = obs.new_full((obs.shape[0],), 20.0)
@@ -96,10 +108,15 @@ class MemorySmall(nn.Module):
             if units is None:
                 continue
             obs_mean = obs[row].mean(dim=0)  # [D]
-            instr_emb = torch.stack(units).mean(dim=0)  # [D]
-            logits[row] = self.scorer(
-                torch.cat([obs_mean, instr_emb], dim=-1)
-            ).squeeze()  # 变成标量
+            unit_stack = torch.stack(units)  # [K, D]
+            instr_emb = unit_stack.mean(dim=0)  # [D]（先验项，逐帧恒定）
+            align = F.cosine_similarity(
+                self.W_mem(obs_mean).unsqueeze(0), self.W_unit(unit_stack), dim=-1
+            )  # [K]
+            logits[row] = (
+                self.scorer(torch.cat([obs_mean, instr_emb], dim=-1)).squeeze()
+                + self.align_gate_scale * align.max()
+            )
         return logits  # [B]
 
     # ---------------- 存储 / 检索 ----------------
@@ -192,8 +209,20 @@ class MemorySmall(nn.Module):
         bias = self.w_scale * logw if bias is None else bias + self.w_scale * logw
         return bias
 
-    def integrate_memory(self, working_memory: torch.Tensor) -> torch.Tensor:
+    def integrate_memory(
+        self, working_memory: torch.Tensor, w: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
+        """w: [B] 当前帧软门控 σ(scorer logit)（逐帧音量）。
+
+        全局 gate 曾被"多数非 mp 帧的噪声检索"投票压到 0（v1 实测 gate→0.0005、
+        β/γ 梯度∝gate 随之冻结）——记忆有用性是帧稀疏的，音量也必须逐帧。
+        w 由 BCE 稠密监督（非 mp 帧→0），噪声帧从此不进入 gate/β/γ 的梯度投票；
+        w 经此音量路径可微，waypoint loss 会把 scorer 进一步往任务需要的帧校准。
+        无 units 槽位 w≡σ(20)≈1，与旧行为一致（w=None 同样中性）。
+        """
         assert working_memory.dim() == 2, "working_memory should be of shape [B, D]"
+        if w is None:
+            w = working_memory.new_ones(working_memory.shape[0])
         q = working_memory.unsqueeze(1)
         fused_list = []
         use_gt = (
@@ -224,7 +253,7 @@ class MemorySmall(nn.Module):
                             frame_bias.repeat_interleave(n_tokens).unsqueeze(0).to(q_i.dtype)
                         )
                 retrieved_i, _ = self.memory_attn(q_i, kv, kv, attn_mask=attn_mask)
-                fused_list.append(q_i + self.gate * retrieved_i)
+                fused_list.append(q_i + self.gate * w[i] * retrieved_i)
         fused_memory = torch.cat(fused_list, dim=0)  # [B, 1, D]
         return fused_memory.squeeze(1)  # [B, D]
 
@@ -262,9 +291,13 @@ class MemorySmall(nn.Module):
         return torch.stack(losses).mean()
 
     def gate_loss(
-        self, logits: torch.Tensor, is_mp: torch.Tensor, pos_weight: float = 20.0
+        self, logits: torch.Tensor, is_mp: torch.Tensor, pos_weight: float = 1.0
     ) -> torch.Tensor:
-        """软门控 BCE（is_mp 帧占比 ~4%，用 pos_weight 抗不平衡）。"""
+        """软门控 BCE。pos_weight=1：软目标（mp±邻域 0.2~0.6）自带再平衡；
+        pw>1 会灾难性扭曲软目标校准（t=0.2 在 pw=20 下最优预测 σ=0.83 而非
+        0.2）——v1/v2 实测 pw=20 把 scorer 压成恒定类先验，gate_loss 卡 ~2.1。"""
+        if pos_weight == 1.0:
+            return F.binary_cross_entropy_with_logits(logits, is_mp.to(logits.dtype))
         return F.binary_cross_entropy_with_logits(
             logits, is_mp.to(logits.dtype), pos_weight=logits.new_tensor(pos_weight)
         )

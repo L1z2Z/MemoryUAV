@@ -5,17 +5,17 @@
 root_dir=/home/hhl/TravelUAV/TravelUAV # TravelUAV directory
 model_dir=$root_dir/Model/LLaMA-UAV
 
-CUDA_VISIBLE_DEVICES=1 python -u $root_dir/src/vlnce_src/eval.py \
+CUDA_VISIBLE_DEVICES=6 python -u $root_dir/src/vlnce_src/eval.py \
     --run_type eval \
     --name TravelLLM \
-    --gpu_id 3 \
-    --simulator_tool_port 30017 \
+    --gpu_id 7 \
+    --simulator_tool_port 30010 \
     --DDP_MASTER_PORT 80015 \
     --batchSize 2 \
     --no_help True \
     --avoidance_help True \
     --history_window 1 \
-    --maxWaypoints 500 \
+    --maxWaypoints 400 \
     --dataset_path /data6/shared/TravelUAV_memory \
     --eval_save_path /data2/shared/xrf/TravelUAV/eval_results/memory_pea/baseline_B2_nohist_avoid \
     --model_path /home/hhl/TravelUAV/TravelUAV/Model/LLaMA-UAV/work_dirs/baseline_B2_nohist-merged \

@@ -658,14 +658,14 @@ class LLaVATrainer(Trainer):
                     # 每 10 个 optimizer step 打印分相耗时（所有 rank，用于看 desync）
                     if self.state.global_step % 10 == 0:
                         _acc = self._phase_acc
-                        _r = self.args.local_rank if self.args.local_rank >= 0 else -1
-                        print(
-                            f"[phase r{_r}] step {self.state.global_step}: "
-                            f"data={_acc['data']:.1f}s prep={_acc['prep']:.1f} "
-                            f"fwd={_acc['fwd']:.1f} bwd={_acc['bwd']:.1f} "
-                            f"optim={_acc['optim']:.1f} (共 {sum(_acc.values()):.1f}s / 10 步)",
-                            flush=True,
-                        )
+                        # _r = self.args.local_rank if self.args.local_rank >= 0 else -1
+                        # print(
+                        #     f"[phase r{_r}] step {self.state.global_step}: "
+                        #     f"data={_acc['data']:.1f}s prep={_acc['prep']:.1f} "
+                        #     f"fwd={_acc['fwd']:.1f} bwd={_acc['bwd']:.1f} "
+                        #     f"optim={_acc['optim']:.1f} (共 {sum(_acc.values()):.1f}s / 10 步)",
+                        #     flush=True,
+                        # )
                         for _k in _acc:
                             _acc[_k] = 0.0
 
@@ -787,22 +787,20 @@ class LLaVATrainer(Trainer):
             loss_mb = smp_forward_backward(model, inputs, self.args.gradient_accumulation_steps)
             return loss_mb.reduce_mean().detach().to(self.args.device)
 
-        # GT bank 退火（scheduled sampling）：从 100% GT 库线性退火到 floor。
-        # 融合侧先在干净 GT 库学检索，逐渐混入模型自筛选库，防训测漂移。
+        # GT bank 退火（scheduled sampling）：前半程线性 1→floor（默认 0），
+        # 后半程恒 floor=纯自库——eval 永远检索自建库，后半程完全对齐 eval 分布。
+        # 退火只在前半程暴露于 GT 标签（容忍标注偏移），自库全帧存储天然免疫。
         core = (
             model.module
             if (not hasattr(model, "memory_module") and hasattr(model, "module"))
             else model
         )
         _mm = getattr(core, "memory_module", None)
-        if (
-            _mm is not None
-            and getattr(_mm, "mode", "") == "key_frame"
-            and getattr(_mm, "gt_bank_ratio_floor", 0.0) > 0
-        ):
+        if _mm is not None and getattr(_mm, "mode", "") == "key_frame":
             _prog = self.state.global_step / max(self.state.max_steps, 1)
             _mm.gt_bank_ratio = max(
-                _mm.gt_bank_ratio_floor, 1.0 - (1.0 - _mm.gt_bank_ratio_floor) * _prog
+                _mm.gt_bank_ratio_floor,
+                1.0 - (1.0 - _mm.gt_bank_ratio_floor) * min(1.0, _prog / 0.5),
             )
 
         with self.compute_loss_context_manager():
@@ -828,7 +826,11 @@ class LLaVATrainer(Trainer):
         loss_dict["loss"] = loss
         # 记忆门控监测：随 loss 一起进入日志/wandb。必须 clone()——
         # _maybe_log_save_evaluate 会对 loss_dict 里的张量做原地清零，直接 detach 会把 gate 参数清成 0
-        core = model.module if (not hasattr(model, "memory_module") and hasattr(model, "module")) else model
+        core = (
+            model.module
+            if (not hasattr(model, "memory_module") and hasattr(model, "module"))
+            else model
+        )
         if hasattr(core, "memory_module"):
             loss_dict["gate"] = core.memory_module.gate.detach().clone()
             if getattr(core.memory_module, "mode", "") == "key_frame":

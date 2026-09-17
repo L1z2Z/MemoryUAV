@@ -8,16 +8,21 @@ TravelUAV_memory 记忆基准的过程性评测指标（独立于旧 metric.sh �
 - CE（Counting Error，counting 任务）：停止位置落在某 landmark 半径内时
   CE = |所在编号 - 目标编号|；否则 CE = CE_max(=10)。同时输出 MAE、符号化均值、
   完全正确率。目标编号从指令文本数字解析。
-- SRR（PEA）：回访目标 = GT 轨迹末点（任务语义：先按序到访 mp1..mpK，再返回指令
-  描述的某个中途 mp——GT 路径为 1..K→…→该点，末点即回访点）。SRR = eval 飞行路径
-  **最后一个记录点**是否落在回访点半径内。
-- final_dist（PEA）：仅统计未成功回访的 episode（成功回访记 0）。
+- SRR/final_dist（PEA）有两套定义，由模块级开关 PEA_METRIC_MODE 显式切换
+  （定义处见 metrics_pea_legacy / metrics_pea_strict）：
+  * legacy：SRR = 末点是否落在回访点（GT 轨迹末点）半径内；final_dist 全部
+    episode 参与，成功回访记 0、失败记真实距离。
+  * strict：SRR = RMPR==1（全部记忆点按时间序、按 GT 顺序到达）的 ep 占比；
+    final_dist 只统计成功抵达前 5 个记忆点的 ep（K<5 时要求全部到达），未达者
+    记 None 不进均值（早期夭折 ep 的距离只反映飞行长度、不反映回访质量）；
+    抵达前 5 mp 且物理终点落在回访点半径内仍记 0。
 - nDTW：飞行路径 vs GT 轨迹的规整相似度（标准 VLN 指标，稠密几何锚）。
 
 输入：eval 结果目录（每 episode 一个子目录，log/*.json 含逐 sub-frame 位置）
      + 数据集根目录（merged_data.json / instruction_units.json）。
 用法：见 scripts/memory_metric.sh。
 """
+
 import argparse
 import glob
 import json
@@ -30,6 +35,7 @@ CE_MAX = 10
 
 
 # ---------------- 通用工具 ----------------
+
 
 def load_flown_path(episode_dir):
     """eval 结果目录 → 飞行位置序列 [T, 3]（按 sub-frame 时间序）"""
@@ -75,6 +81,7 @@ def mp_positions(gt):
 def longest_increasing_subsequence(seq):
     """O(n log n) LIS 长度（严格递增）"""
     import bisect
+
     tails = []
     for x in seq:
         i = bisect.bisect_left(tails, x)
@@ -94,7 +101,10 @@ def visit_order(flown, mps, radius):
     order = []
     for k in range(len(mps)):
         if reached[k]:
-            t = int(np.argmin(d[:, k] < radius))  # 首次进入时刻
+            # 首次进入时刻 = 布尔掩码首个 True。必须用 argmax：argmin 找的是
+            # 首个 False（首次"在半径外"，几乎恒为 t=0），会把 visit_order
+            # 变成恒升序 → RMPR≡reached、OOR≡0（曾长期未被发现）
+            t = int(np.argmax(d[:, k] < radius))
             order.append((t, k))
     order.sort()
     return [k for _, k in order]
@@ -102,6 +112,7 @@ def visit_order(flown, mps, radius):
 
 def ndtw(flown, gt_traj, penalty=0.001):
     """标准 nDTW（0~1，越大越好）。路径较稠密，先等距降采样到 ~200 点加速。"""
+
     def downsample(p, n=200):
         if len(p) <= n:
             return p
@@ -131,6 +142,7 @@ def ndtw(flown, gt_traj, penalty=0.001):
 
 
 # ---------------- 各任务指标 ----------------
+
 
 def metrics_sequence(flown, gt, radius):
     mps, K = mp_positions(gt)
@@ -167,15 +179,23 @@ def metrics_counting(flown, gt, radius):
         ce = abs(k + 1 - target)
     else:
         ce = CE_MAX
-    return {"CE": ce, "signed": (k + 1 - target) if d[k] < radius else CE_MAX,
-            "exact": float(ce == 0)}
+    return {
+        "CE": ce,
+        "signed": (k + 1 - target) if d[k] < radius else CE_MAX,
+        "exact": float(ce == 0),
+    }
 
 
-def metrics_pea(flown, gt, radius):
-    """回访目标 = GT 轨迹末点（= 指令描述的中途记忆点）。
+# ---------------- PEA：SRR/final_dist 两套定义（改 PEA_METRIC_MODE 切换） ----------------
 
-    SRR：飞行路径最后一个记录点是否落在回访点半径内。
-    final_dist：成功回访记 0（只在失败项上体现距离，避免与成功率混淆）。"""
+PEA_METRIC_MODE = "strict"  # "legacy" | "strict"
+
+
+def metrics_pea_legacy(flown, gt, radius):
+    """旧版（legacy）：回访目标 = GT 轨迹末点。
+
+    SRR = 飞行路径最后一个记录点是否落在回访点半径内。
+    final_dist = 全部 episode 参与均值：成功回访记 0，未成功记到回访点的真实距离。"""
     target = gt["traj"][-1]
     d_final = float(np.linalg.norm(flown[-1] - target))
     success = d_final < radius
@@ -183,6 +203,34 @@ def metrics_pea(flown, gt, radius):
         "SRR": float(success),
         "final_dist": 0.0 if success else d_final,
     }
+
+
+def metrics_pea_strict(flown, gt, radius):
+    """新版（strict）：回访目标 = GT 轨迹末点。
+
+    SRR：该 episode 的 RMPR 是否 =1（全部记忆点按时间序、按 GT 顺序到达），
+    均值即"RMPR=1 的 episode 数量 / 总数"。
+    final_dist：只统计成功抵达前 5 个记忆点的 episode（K<5 时要求全部到达）；
+    未达前 5 mp 记 None（summarize 跳过、不进均值）。早期夭折 episode 的末点
+    距离只反映飞行长度、不反映回访质量。物理终点落在回访点半径内仍记 0。"""
+    mps, K = mp_positions(gt)
+    if K == 0:
+        return None
+    order = visit_order(flown, mps, radius)
+    lis = longest_increasing_subsequence(order)
+    reached_first5 = set(order) >= set(range(min(5, K)))
+    target = gt["traj"][-1]
+    d_final = float(np.linalg.norm(flown[-1] - target))
+    return {
+        "SRR": float(lis == K),
+        "final_dist": (0.0 if d_final < radius else d_final) if reached_first5 else None,
+    }
+
+
+def metrics_pea(flown, gt, radius):
+    """按 PEA_METRIC_MODE 分发到 legacy / strict 两套定义之一。"""
+    fn = metrics_pea_legacy if PEA_METRIC_MODE == "legacy" else metrics_pea_strict
+    return fn(flown, gt, radius)
 
 
 TASK_METRICS = {
@@ -195,10 +243,9 @@ TASK_METRICS = {
 
 # ---------------- 主流程 ----------------
 
-def evaluate(eval_dir, task, radii=(5.0, 10.0)):
-    ep_dirs = sorted(
-        d for d in glob.glob(os.path.join(eval_dir, "*")) if os.path.isdir(d)
-    )
+
+def evaluate(eval_dir, task, radii=(10.0, 15.0)):
+    ep_dirs = sorted(d for d in glob.glob(os.path.join(eval_dir, "*")) if os.path.isdir(d))
     # 去重：同一 episode 可能以 sequence_X / oracle_sequence_X / success_sequence_X
     # 多种前缀被重复保存（历史 wrap bug / 多次重跑），只保留最新一次
     by_name = {}
@@ -228,28 +275,40 @@ def summarize(rows):
         return {}
     out = {}
     for k in rows[0]:
-        vals = [r[k] for r in rows]
-        out[f"{k}_mean"] = float(np.mean(vals))
+        vals = [r[k] for r in rows if r[k] is not None]
+        if len(vals) < len(rows):
+            out[f"{k}_n"] = len(vals)  # 有效样本数（None 被过滤的 ep 不计入）
+        if vals:
+            out[f"{k}_mean"] = float(np.mean(vals))
     return out
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--eval_dir", required=True, help="eval 结果目录")
-    parser.add_argument("--task", required=True,
-                        choices=["sequence", "counting", "position_env_action", "prospective"])
+    parser.add_argument(
+        "--task",
+        required=True,
+        choices=["sequence", "counting", "position_env_action", "prospective"],
+    )
     args = parser.parse_args()
 
     reports = evaluate(args.eval_dir, args.task)
-    n = len(reports[5.0])
-    print(f"\n===== 记忆指标 | task={args.task} | {args.eval_dir} =====")
+    n = len(next(iter(reports.values())))
+    pea_mode = f" | PEA={PEA_METRIC_MODE}" if args.task in ("position_env_action", "prospective") else ""
+    print(f"\n===== 记忆指标 | task={args.task}{pea_mode} | {args.eval_dir} =====")
     print(f"episodes: {n}（碰撞/超时计 0 分不剔除）")
     for radius, rows in reports.items():
         s = summarize(rows)
-        pretty = "  ".join(f"{k}={v:.3f}" for k, v in s.items())
+        pretty = "  ".join(
+            f"{k}={int(v)}" if k.endswith("_n") else f"{k}={v:.3f}" for k, v in s.items()
+        )
         print(f"[R={radius:g}m] {pretty}")
-    print("（RMPR=有序到达比例(LIS/K) OOR=乱序率 nDTW=轨迹相似 BRD=最近回访距离")
-    print("  SRR=回访成功率 CE=计数误差(signed=符号化) exact=计数全对率）")
+    print("（RMPR=有序到达比例(LIS/K) OOR=乱序率 nDTW=轨迹相似")
+    srr_note = (
+        "SRR=回访成功率(物理末点入半径)" if PEA_METRIC_MODE == "legacy" else "SRR=全序到达率(RMPR=1占比)"
+    )
+    print(f"  {srr_note} _n=过滤后有效样本数 CE=计数误差 exact=计数全对率）")
 
 
 if __name__ == "__main__":
