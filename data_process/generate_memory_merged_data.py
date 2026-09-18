@@ -244,5 +244,7 @@ if __name__ == "__main__":
         "ModernCityDowntown",
         "NordicHarbour",
     ]:
-        for TASK in ["position_env_action", "sequence", "counting"]:
+        # 本次补全：counting（旧 69 条之外的 131 条）+ prospective（全新 492 条）。
+        # sequence/pea 已完备，不重跑（SKIP_EXISTING=False 会整表重写，无谓 churn）。
+        for TASK in ["counting", "prospective"]:
             main()

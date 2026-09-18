@@ -1,21 +1,31 @@
 """
 TravelUAV_memory 记忆基准的过程性评测指标（独立于旧 metric.sh 的 NE/SR/OSR/SPL）。
 
-指标定义（半径 R：主 5m、附 10m 敏感性；碰撞/超时 episode 计 0 分不剔除）：
-- RMPR（ Reached Memory Point Ratio）= LIS(按时间序首次进入半径的 mp 编号序列) / K。
-  捕捉"按有效顺序到达记忆点"的比例；重复进入只记首次。
-- OOR（乱序率）= (去重到达数 - LIS) / K：绕圈重访/乱序浪费的诊断量。
+指标定义（半径 R：主 20m、附 15m 敏感性；碰撞/超时 episode 计 0 分不剔除）：
+- RMPR（ Reached Memory Point Ratio）= LIS(按时间序的 mp 访问事件序列) / K。
+  访问事件含重复访问：进入半径后又出了"半径+MP_REVISIT_HYSTERESIS(3m)"
+  的范围、再次进入半径即多记一次（滞回带防边缘抖动刷假重复）。LIS 为严格
+  递增，同一 mp 最多贡献 1，重复访问可"补救"时序（如 1→0→1 中 0→1 有效）。
+- OOR = (访问事件总数 - LIS) / K：乱序 + 重复访问浪费的诊断量（可 >1）。
+- reached = 去重后到达过的 mp 比例（≤1）。
 - CE（Counting Error，counting 任务）：停止位置落在某 landmark 半径内时
   CE = |所在编号 - 目标编号|；否则 CE = CE_max(=10)。同时输出 MAE、符号化均值、
   完全正确率。目标编号从指令文本数字解析。
 - SRR/final_dist（PEA）有两套定义，由模块级开关 PEA_METRIC_MODE 显式切换
-  （定义处见 metrics_pea_legacy / metrics_pea_strict）：
+  （定义处见 metrics_pea_legacy / metrics_pea_strict），两套均附带 RMPR：
   * legacy：SRR = 末点是否落在回访点（GT 轨迹末点）半径内；final_dist 全部
     episode 参与，成功回访记 0、失败记真实距离。
-  * strict：SRR = RMPR==1（全部记忆点按时间序、按 GT 顺序到达）的 ep 占比；
-    final_dist 只统计成功抵达前 5 个记忆点的 ep（K<5 时要求全部到达），未达者
-    记 None 不进均值（早期夭折 ep 的距离只反映飞行长度、不反映回访质量）；
-    抵达前 5 mp 且物理终点落在回访点半径内仍记 0。
+  * strict：SRR = 真回访率——进入回访点 PEA_REVISIT_ENTER 内、又离开
+    PEA_REVISIT_LEAVE 外、最后一个轨迹点落在 PEA_REVISIT_REENTER 内
+    （回访点 = GT 轨迹末点；三个阈值与 R 无关，只输出 R=ENTER 一行）；
+    final_dist 只统计"进入过 ENTER 又离开过 LEAVE"的 ep，末点仍在 REENTER
+    内记 0、否则记真实距离，其余 ep 记 None 不进均值（早期夭折 ep 的距离
+    只反映飞行长度、不反映回访质量）；该过滤的有效样本占比单独输出
+    revisit_ratio = final_dist 有效样本数 / 总 ep 数。
+- SR/FR/NT（prospective）：任务终点 = GT 轨迹（trajectory.json）末点，
+  与返航段（trajectory_raw.json 多出的尾部）无关。三分类互斥完备（均值和恒
+  为 1）：SR = 末点在终点半径内结束任务；FR = 曾进入终点半径但最终未在半径
+  内结束；NT（未触发率）= 从未进入过终点半径。
 - nDTW：飞行路径 vs GT 轨迹的规整相似度（标准 VLN 指标，稠密几何锚）。
 
 输入：eval 结果目录（每 episode 一个子目录，log/*.json 含逐 sub-frame 位置）
@@ -92,20 +102,43 @@ def longest_increasing_subsequence(seq):
     return len(tails)
 
 
+# mp 重复访问判定的滞回带宽度：进入半径后又出了"半径+此值"的范围、再次进入半径，
+# 才算一次重复访问（防止在半径边缘抖动刷出大量假重复）
+MP_REVISIT_HYSTERESIS = 3.0
+
+
 def visit_order(flown, mps, radius):
-    """按时间序记录首次进入各 mp 半径的 mp 编号序列（0-based，重复只记首次）"""
+    """按时间序记录各 mp 的访问事件序列（0-based mp 编号，同一 mp 可重复出现）。
+
+    一次"访问" = 进入 mp 半径。同一 mp 的重复访问 = 进入半径后又出了
+    "半径+MP_REVISIT_HYSTERESIS"的范围、之后再次进入半径（滞回带外的往返
+    才算真重复）。每个访问事件取该次进入的首个时刻。
+    实现：进入沿（inside 的上升沿）为候选访问；一条进入沿要计为重复访问，
+    需在其与上一次已计访问之间存在离开沿（outside 的上升沿）。"""
     if flown is None or mps is None or len(mps) == 0:
         return []
     d = np.linalg.norm(flown[:, None, :] - mps[None, :, :], axis=-1)  # [T, K]
-    reached = d.min(axis=0) < radius  # 各 mp 是否曾被进入半径
+    exit_thr = radius + MP_REVISIT_HYSTERESIS
     order = []
     for k in range(len(mps)):
-        if reached[k]:
-            # 首次进入时刻 = 布尔掩码首个 True。必须用 argmax：argmin 找的是
-            # 首个 False（首次"在半径外"，几乎恒为 t=0），会把 visit_order
-            # 变成恒升序 → RMPR≡reached、OOR≡0（曾长期未被发现）
-            t = int(np.argmax(d[:, k] < radius))
-            order.append((t, k))
+        inside = d[:, k] < radius
+        outside = d[:, k] > exit_thr
+
+        def rising_edges(mask):
+            # 上升沿：t 时刻 True 且 t-1 时刻 False（t=0 为 True 也算，即首帧已在半径内）。
+            # 首次进入时刻必须取首个 True（argmin 找的是首个 False，几乎恒为 t=0，
+            # 会把序列变成恒升序 → RMPR≡reached、OOR≡0，曾长期未被发现）
+            return np.flatnonzero(mask & ~np.concatenate(([False], mask[:-1])))
+
+        ins_edges = rising_edges(inside)
+        out_edges = rising_edges(outside)
+        visits = []
+        for t in ins_edges:
+            if not visits:
+                visits.append(int(t))  # 首次进入
+            elif ((out_edges > visits[-1]) & (out_edges < t)).any():
+                visits.append(int(t))  # 上次访问后离开过滞回带外 → 重复访问
+        order.extend((t, k) for t in visits)
     order.sort()
     return [k for _, k in order]
 
@@ -148,12 +181,12 @@ def metrics_sequence(flown, gt, radius):
     mps, K = mp_positions(gt)
     if K == 0:
         return None
-    order = visit_order(flown, mps, radius)
+    order = visit_order(flown, mps, radius)  # 含重复访问事件
     lis = longest_increasing_subsequence(order)
     return {
-        "RMPR": lis / K,
-        "reached": len(order) / K,
-        "OOR": (len(order) - lis) / K,
+        "RMPR": lis / K,  # 严格递增 LIS：同一 mp 最多贡献 1，重复访问可"补救"时序
+        "reached": len(set(order)) / K,  # 去重：到达过的 mp 比例（≤1）
+        "OOR": (len(order) - lis) / K,  # 乱序 + 重复访问的浪费（可 >1）
         "nDTW": ndtw(flown, gt["traj"]),
     }
 
@@ -191,39 +224,73 @@ def metrics_counting(flown, gt, radius):
 PEA_METRIC_MODE = "strict"  # "legacy" | "strict"
 
 
+def rmpr(flown, gt, radius):
+    """RMPR = LIS(按时间序首次进入半径的 mp 编号序列) / K；无记忆点标注时返回 None。"""
+    mps, K = mp_positions(gt)
+    if K == 0:
+        return None
+    order = visit_order(flown, mps, radius)
+    return longest_increasing_subsequence(order) / K
+
+
 def metrics_pea_legacy(flown, gt, radius):
     """旧版（legacy）：回访目标 = GT 轨迹末点。
 
     SRR = 飞行路径最后一个记录点是否落在回访点半径内。
-    final_dist = 全部 episode 参与均值：成功回访记 0，未成功记到回访点的真实距离。"""
+    final_dist = 全部 episode 参与均值：成功回访记 0，未成功记到回访点的真实距离。
+    RMPR = 过程指标（有序到达记忆点比例），无 units 标注的 ep 记 None。"""
     target = gt["traj"][-1]
     d_final = float(np.linalg.norm(flown[-1] - target))
     success = d_final < radius
     return {
         "SRR": float(success),
         "final_dist": 0.0 if success else d_final,
+        "RMPR": rmpr(flown, gt, radius),
     }
 
 
-def metrics_pea_strict(flown, gt, radius):
-    """新版（strict）：回访目标 = GT 轨迹末点。
+# strict 回访判定"进 X → 出 Y → 再进 Z"的三个阈值（与 R 无关，按需在此修改）
+PEA_REVISIT_ENTER = 15.0  # 第一次进入回访点半径
+PEA_REVISIT_LEAVE = 18.0  # 进入后又"离开"的判定半径
+PEA_REVISIT_REENTER = 20.0  # 离开之后再次回到回访点半径
 
-    SRR：该 episode 的 RMPR 是否 =1（全部记忆点按时间序、按 GT 顺序到达），
-    均值即"RMPR=1 的 episode 数量 / 总数"。
-    final_dist：只统计成功抵达前 5 个记忆点的 episode（K<5 时要求全部到达）；
-    未达前 5 mp 记 None（summarize 跳过、不进均值）。早期夭折 episode 的末点
-    距离只反映飞行长度、不反映回访质量。物理终点落在回访点半径内仍记 0。"""
-    mps, K = mp_positions(gt)
-    if K == 0:
-        return None
-    order = visit_order(flown, mps, radius)
-    lis = longest_increasing_subsequence(order)
-    reached_first5 = set(order) >= set(range(min(5, K)))
+
+def _revisit_flags(flown, gt):
+    """对回访点（GT 轨迹末点）检测"到过又离开过"(entered_left) 与 "离开后停在回访点附近"(returned)。
+
+    entered_left：存在 t1<t2，d(t1)<ENTER 且 d(t2)>LEAVE；
+    returned：末点（最后一个轨迹点）d[-1]<REENTER。
+    起点即在 ENTER 内视为已进入（PEA 回访点可在起步附近，"离开再回来"即回访）。"""
+    target = gt["traj"][-1]
+    d = np.linalg.norm(flown - target, axis=-1)
+    inside = d < PEA_REVISIT_ENTER
+    outside = d > PEA_REVISIT_LEAVE
+    if not inside.any():
+        return False, False
+    t1 = int(np.argmax(inside))  # 首次进入时刻
+    out_after = np.nonzero(outside[t1:])[0]
+    if len(out_after) == 0:
+        return False, False  # 进过但从未离开过
+    return True, bool(d[-1] < PEA_REVISIT_REENTER)  # 最后一步：末点是否回到 REENTER 内
+
+
+def metrics_pea_strict(flown, gt, radius):
+    """新版（strict）：回访点 = GT 轨迹末点，判定阈值 = PEA_REVISIT_ENTER/LEAVE/REENTER
+    三个模块级参数（数值见常量定义处，与 R 无关）。
+
+    SRR = 真回访：进入回访点 ENTER 内、又离开 LEAVE 外、最后一个轨迹点落在
+    REENTER 内（要求最终停在回访点附近）。
+    final_dist：只统计"进入过 ENTER 又离开过 LEAVE"的 ep（至少完成过一次出发-
+    返程结构的 ep）；末点仍在 REENTER 内记 0，否则记末点到回访点的真实距离；
+    其余 ep 记 None 不进均值（早期夭折 ep 的距离只反映飞行长度、不反映回访质量）。
+    RMPR：单集过程指标（有序到达记忆点比例，含重复访问），无 units 标注时记 None。"""
+    entered_left, returned = _revisit_flags(flown, gt)
     target = gt["traj"][-1]
     d_final = float(np.linalg.norm(flown[-1] - target))
     return {
-        "SRR": float(lis == K),
-        "final_dist": (0.0 if d_final < radius else d_final) if reached_first5 else None,
+        "SRR": float(returned),
+        "final_dist": (0.0 if d_final < PEA_REVISIT_REENTER else d_final) if entered_left else None,
+        "RMPR": rmpr(flown, gt, radius),
     }
 
 
@@ -233,18 +300,40 @@ def metrics_pea(flown, gt, radius):
     return fn(flown, gt, radius)
 
 
+def metrics_prospective(flown, gt, radius):
+    """prospective：任务终点 = GT 轨迹（trajectory.json）末点，与返航段无关。
+
+    三分类（每 ep 三者恰居其一，均值即三种比率，和恒为 1）：
+    SR（成功率）= 末点落在终点半径内结束任务；
+    FR（失败率）= 曾进入过终点半径，但最终未在半径内结束任务；
+    NT（未触发率）= 从未进入过终点半径。"""
+    target = gt["traj"][-1]
+    d = np.linalg.norm(flown - target, axis=-1)
+    entered = bool((d < radius).any())
+    ended = bool(d[-1] < radius)
+    return {
+        "SR": float(ended),
+        "FR": float(entered and not ended),
+        "NT": float(not entered),
+    }
+
+
 TASK_METRICS = {
     "sequence": metrics_sequence,
     "counting": metrics_counting,
     "position_env_action": metrics_pea,
-    "prospective": metrics_pea,  # 占位：任务落地后换 TAR/IE
+    "prospective": metrics_prospective,
 }
 
 
 # ---------------- 主流程 ----------------
 
 
-def evaluate(eval_dir, task, radii=(10.0, 15.0)):
+def evaluate(eval_dir, task, radii=(20.0, 15.0)):
+    if task == "position_env_action" and PEA_METRIC_MODE == "strict":
+        # strict 的回访判定阈值 ENTER/LEAVE/REENTER 与 R 无关，双半径只会打印
+        # 两行完全相同的结果，只保留 R=ENTER 一行
+        radii = (PEA_REVISIT_ENTER,)
     ep_dirs = sorted(d for d in glob.glob(os.path.join(eval_dir, "*")) if os.path.isdir(d))
     # 去重：同一 episode 可能以 sequence_X / oracle_sequence_X / success_sequence_X
     # 多种前缀被重复保存（历史 wrap bug / 多次重跑），只保留最新一次
@@ -295,20 +384,32 @@ def main():
 
     reports = evaluate(args.eval_dir, args.task)
     n = len(next(iter(reports.values())))
-    pea_mode = f" | PEA={PEA_METRIC_MODE}" if args.task in ("position_env_action", "prospective") else ""
+    pea_mode = f" | PEA={PEA_METRIC_MODE}" if args.task == "position_env_action" else ""
     print(f"\n===== 记忆指标 | task={args.task}{pea_mode} | {args.eval_dir} =====")
     print(f"episodes: {n}（碰撞/超时计 0 分不剔除）")
     for radius, rows in reports.items():
         s = summarize(rows)
+        if args.task == "position_env_action" and PEA_METRIC_MODE == "strict":
+            # final_dist_n（有效样本数）改报为 revisit_ratio = final_dist 有效样本数 / 总 ep 数
+            s.pop("final_dist_n", None)
+            s["revisit_ratio"] = (
+                sum(r["final_dist"] is not None for r in rows) / len(rows) if rows else 0.0
+            )
         pretty = "  ".join(
             f"{k}={int(v)}" if k.endswith("_n") else f"{k}={v:.3f}" for k, v in s.items()
         )
         print(f"[R={radius:g}m] {pretty}")
-    print("（RMPR=有序到达比例(LIS/K) OOR=乱序率 nDTW=轨迹相似")
-    srr_note = (
-        "SRR=回访成功率(物理末点入半径)" if PEA_METRIC_MODE == "legacy" else "SRR=全序到达率(RMPR=1占比)"
-    )
-    print(f"  {srr_note} _n=过滤后有效样本数 CE=计数误差 exact=计数全对率）")
+    legend = {
+        "sequence": "RMPR=有序到达比例(LIS/K) reached=去重到达比例 OOR=乱序+重复访问浪费 nDTW=轨迹相似",
+        "counting": "CE=计数误差 signed=符号化误差 exact=计数全对率",
+        "prospective": "SR=终点半径内结束 FR=曾入终点半径但未在内结束 NT=未触发率(从未进入终点半径)",
+        "position_env_action": (
+            "SRR=回访成功率(物理末点入半径) RMPR=有序到达比例(LIS/K)"
+            # if PEA_METRIC_MODE == "legacy"
+            # else f"SRR=真回访率(入{PEA_REVISIT_ENTER:g}m→离{PEA_REVISIT_LEAVE:g}m→末点入{PEA_REVISIT_REENTER:g}m) revisit_ratio=形成出发-返程结构的ep占比 final_dist=仅此类ep的末点距离(在{PEA_REVISIT_REENTER:g}m内记0) RMPR=有序到达比例(LIS/K)"
+        ),
+    }[args.task]
+    print(f"（{legend} _n=过滤后有效样本数）")
 
 
 if __name__ == "__main__":

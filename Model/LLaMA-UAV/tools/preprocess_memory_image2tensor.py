@@ -72,9 +72,8 @@ def load_episode_paths(ep_dir):
         return None, f"各相机 PNG 数不一致: {[len(lst) for lst in cam_lists]}"
     traj_json = os.path.join(ep_dir, "trajectory", "trajectory.json")
     with open(traj_json, "r") as f:
-        n_traj = len(json.load(f))
-    if n != n_traj:
-        return None, f"PNG 数 {n} != trajectory.json 帧数 {n_traj}"
+        traj = json.load(f)
+    n_traj = len(traj)
     frames = [
         [
             os.path.join(ep_dir, "trajectory", cam, cam_lists[i][idx])
@@ -82,6 +81,23 @@ def load_episode_paths(ep_dir):
         ]
         for idx in range(n)
     ]
+    if n != n_traj:
+        # prospective：相机一直录到任务结束后的返航段。trajectory_raw.json 与 PNG 逐帧
+        # 1:1（全量验证：493/494 集 PNG 数==raw 行数且 trajectory.json 为其精确前缀；
+        # 另有 memory_points 锚点图像像素校验：标注 traj_idx 处差异全局最小）。任务
+        # 轨迹 = 前 n_traj 帧，直接截前缀，返航段图像不入训练。
+        # PNG 缺帧的集（如 BrushifyUrban/prospective_0025 少 1 帧）不满足 n==n_raw，
+        # 继续报错 → 应从数据划分剔除，绝不产生错位张量。
+        traj_raw_json = os.path.join(ep_dir, "trajectory", "trajectory_raw.json")
+        if os.path.isfile(traj_raw_json):
+            with open(traj_raw_json, "r") as f:
+                raw = json.load(f)
+            if n == len(raw) and n > n_traj and all(
+                abs(a[0] - b[0]) + abs(a[1] - b[1]) + abs(a[2] - b[2]) < 0.5
+                for a, b in ((traj[0], raw[0]), (traj[-1], raw[n_traj - 1]))
+            ):
+                return frames[:n_traj], None
+        return None, f"PNG 数 {n} != trajectory.json 帧数 {n_traj}"
     return frames, None
 
 
@@ -115,22 +131,38 @@ def worker(traj_dir):
 
 
 if __name__ == "__main__":
-    task_dir = os.path.join(DATASET_ROOT, SCENE, TASK)
-    if not os.path.isdir(task_dir):
-        sys.exit(f"[错误] 数据集任务目录不存在: {task_dir}")
-    ep_dirs = [
-        os.path.join(task_dir, n)
-        for n in sorted(os.listdir(task_dir))
-        if re.fullmatch(rf"{TASK}_\d{{4}}", n)
+    # 本次补全：counting（ModularPark）+ prospective（全部 5 场景）。
+    # SKIP_EXISTING=True 保证已完成任务（sequence/pea）重跑无损。
+    RUNS = [
+        ("ModularPark", "counting"),
+    ] + [
+        (scene, "prospective")
+        for scene in [
+            "BrushifyUrban",
+            "LondonStreet",
+            "ModernCityDowntown",
+            "ModularPark",
+            "NordicHarbour",
+        ]
     ]
-    print(f"{SCENE}/{TASK}: {len(ep_dirs)} episodes 待处理")
-    with multiprocessing.Pool(WORKERS) as p:
-        results = list(tqdm.tqdm(p.imap_unordered(worker, ep_dirs), total=len(ep_dirs)))
+    for SCENE, TASK in RUNS:
+        task_dir = os.path.join(DATASET_ROOT, SCENE, TASK)
+        if not os.path.isdir(task_dir):
+            print(f"[跳过] 数据集任务目录不存在: {task_dir}", file=sys.stderr)
+            continue
+        ep_dirs = [
+            os.path.join(task_dir, n)
+            for n in sorted(os.listdir(task_dir))
+            if re.fullmatch(rf"{TASK}_\d{{4}}", n)
+        ]
+        print(f"{SCENE}/{TASK}: {len(ep_dirs)} episodes 待处理")
+        with multiprocessing.Pool(WORKERS) as p:
+            results = list(tqdm.tqdm(p.imap_unordered(worker, ep_dirs), total=len(ep_dirs)))
 
-    stats = {"ok": 0, "skipped": 0, "error": 0}
-    for traj_dir, msg in results:
-        key = msg.split(":")[0]
-        stats[key] = stats.get(key, 0) + 1
-        if key == "error":
-            print(f"[失败] {traj_dir}: {msg}", file=sys.stderr)
-    print(f"\n[汇总] {SCENE}/{TASK}: {stats}")
+        stats = {"ok": 0, "skipped": 0, "error": 0}
+        for traj_dir, msg in results:
+            key = msg.split(":")[0]
+            stats[key] = stats.get(key, 0) + 1
+            if key == "error":
+                print(f"[失败] {traj_dir}: {msg}", file=sys.stderr)
+        print(f"\n[汇总] {SCENE}/{TASK}: {stats}", flush=True)

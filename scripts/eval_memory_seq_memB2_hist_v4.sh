@@ -17,7 +17,7 @@ CUDA_VISIBLE_DEVICES=4 python -u $root_dir/src/vlnce_src/eval.py \
     --no_help True \
     --avoidance_help True \
     --history_window 50 \
-    --maxWaypoints 500 \
+    --maxWaypoints 650 \
     --dataset_path /data6/shared/TravelUAV_memory \
     --eval_save_path /data2/shared/xrf/TravelUAV/eval_results/memory_sequence/memory_on_B2_hist_v4_avoid \
     --model_path /data2/shared/xrf/TravelUAV/workdirs/memory_key_frame--on_B2_hist_v4--TravelUAV_memory \
