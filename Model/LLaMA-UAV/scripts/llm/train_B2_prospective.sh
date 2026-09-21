@@ -10,14 +10,14 @@ export PYTORCH_CUDA_ALLOC_CONF=garbage_collection_threshold:0.9
 root_dir=/home/hhl/TravelUAV/TravelUAV # TravelUAV directory
 model_dir=$root_dir/Model/LLaMA-UAV
 deepspeed \
-    --include localhost:0,1,2,3,4,5,6,7 \
+    --include localhost:0,1,2,4,5,6 \
     --master_port 29109 \
     $model_dir/llamavid/train/train_uav/train_uav_notice.py \
     --data_path $root_dir/data_memory/memory_dataset/prospective/trainset.json \
     --dataset_path /data6/shared/TravelUAV_memory/ \
     --output_dir /data2/shared/xrf/TravelUAV/workdirs/B2_prospective--TravelUAV_memory \
     --deepspeed $model_dir/scripts/zero2_offload.json \
-    --model_name_or_path $model_dir/work_dirs/baseline_B2-merged \
+    --model_name_or_path $model_dir/work_dirs/baseline_B2_nohist-merged \
     --version imgsp_uav \
     --freeze_backbone True \
     --is_multimodal True \
@@ -30,7 +30,7 @@ deepspeed \
     --memory_type "waypoint_feat" \
     --memory_mode "none" \
     --episode_tail_steps 25 \
-    --history_window 50 \
+    --history_window 1 \
     --group_by_episode True \
     --mm_vision_select_layer -2 \
     --mm_use_im_start_end False \

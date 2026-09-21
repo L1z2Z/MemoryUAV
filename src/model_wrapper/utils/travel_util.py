@@ -342,14 +342,25 @@ def prepare_data_to_inputs(
     rotation_to_target = rotation_matrix_from_vector(x, y)
     history_waypoint = transform_point(history_waypoint, rotation_to_target)
 
+    # 位置盲化（CLI --blind_position，与训练侧 train_uav_notice.py 同参）：窗口首帧为
+    # 原点，抹掉起点系累积里程（cur_pos 即"已飞距离"读数，counting 0.947 捷径根源）。
+    # window=1 → 恒 [0,0,0]；window=50 → 只剩最近 50 帧局部轨迹形状。
+    # delta 是相邻帧差分，对重锚不变（差分抵消平移）。
+    _blind_position = bool(getattr(_cli_args, "blind_position", False))
+    if _blind_position:
+        history_waypoint = history_waypoint - history_waypoint[0]
+
     if len(history_waypoint) >= 2:
         delta = history_waypoint[-1] - history_waypoint[-2]
     else:
         delta = np.array([0, 0, -4.5])
     delta = delta / (np.linalg.norm(delta) + 1e-8)
     delta = ",".join([str(round(x, 1)) for x in delta])
-    cur_pos = history_waypoint[-1]
-    cur_pos = ",".join([str(round(x, 1)) for x in cur_pos])
+    if _blind_position:
+        cur_pos = "0.0,0.0,0.0"  # 与训练侧盲化字符串逐字一致
+    else:
+        cur_pos = history_waypoint[-1]
+        cur_pos = ",".join([str(round(x, 1)) for x in cur_pos])
     # print('stage:', stage,'delta:', delta, 'cur_pos:', cur_pos)
     sources = preprocess_multimodal(
         copy.deepcopy([conversation]), data_args, stage=stage, delta=delta, cur_pos=cur_pos

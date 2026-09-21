@@ -214,7 +214,7 @@ def metrics_counting(flown, gt, radius):
         ce = CE_MAX
     return {
         "CE": ce,
-        "signed": (k + 1 - target) if d[k] < radius else CE_MAX,
+        "signed": (target - (k + 1)) if d[k] < radius else CE_MAX,
         "exact": float(ce == 0),
     }
 

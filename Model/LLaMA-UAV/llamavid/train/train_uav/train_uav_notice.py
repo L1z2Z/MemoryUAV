@@ -99,6 +99,8 @@ HISTORY_WINDOW = 50  # 默认值；train() 启动时用 --history_window 覆盖�
 # 记忆 episode 最长 ~900 帧，全量 history 会让 prompt 随进度线性膨胀到 1500+ tokens
 # （激活峰值随 episode 深度翻倍 = 反复 OOM 的根因），窗口化后 prompt 恒定 ~680 tokens。
 
+BLIND_POSITION = False  # 位置盲化：train() 启动时用 --blind_position 覆盖（与 eval 侧同参）
+
 
 @dataclass
 class ModelArguments:
@@ -130,6 +132,10 @@ class ModelArguments:
     history_window: int = field(
         default=50
     )  # prompt 中 history 帧窗口（50=旧行为；1=只留当前位置=无轨迹记忆泄漏）
+    blind_position: bool = field(
+        default=False
+    )  # 位置盲化：prompt cur_pos 置零 + historys 改窗口内相对量（起点系里程不可见；
+    # window=1 恒 [0,0,0]，window=50 只剩最近 50 帧局部轨迹形状）。关掉"读里程"捷径。
     vision_tower: Optional[str] = field(default=None)
     image_processor: Optional[str] = field(default=None)
     mm_vision_select_layer: Optional[int] = field(default=-1)  # default to the last layer
@@ -1011,7 +1017,12 @@ class LazySupervisedDataset(Dataset):
             future_delta_str = ",".join([str(round(x, 1)) for x in future_delta])
 
             cur_pos = transform_point(cur_pos, rotation_matrix)
-            cur_pos_str = ",".join([str(round(x, 1)) for x in cur_pos])
+            if BLIND_POSITION:
+                # 位置盲化：起点相对坐标本身就是"已飞距离"读数（counting 0.947 捷径根源），
+                # 置零但保留字段格式（token 序列不变，与 eval 侧字符串完全一致）
+                cur_pos_str = "0.0,0.0,0.0"
+            else:
+                cur_pos_str = ",".join([str(round(x, 1)) for x in cur_pos])
 
             """
             ### direct img load
@@ -1152,6 +1163,11 @@ class LazySupervisedDataset(Dataset):
                 )
 
             waypoint = waypoint - history_waypoint[-1]
+            if BLIND_POSITION:
+                # 位置盲化（须在监督差分之后——waypoint 要减的是未重锚的当前位置）：
+                # 窗口首帧为原点。window=1 → 恒 [0,0,0]；window=50 → 只剩最近 50 帧
+                # 局部轨迹形状，起点系累积里程不可见。旋转是线性的，先后等价。
+                history_waypoint = history_waypoint - history_waypoint[0]
             x, y = ori_sources[0]["trajectory"][-1][0], ori_sources[0]["trajectory"][-1][1]
             rotation_matrix = rotation_matrix_from_vector(x, y)
             history_waypoint = transform_point(history_waypoint, rotation_matrix)
@@ -1268,6 +1284,10 @@ class DataCollatorForSupervisedDataset(object):
     """Collate examples for supervised fine-tuning."""
 
     tokenizer: transformers.PreTrainedTokenizer
+    # 槽位元信息开关：基类（非 episode 随机帧路径）默认不注入，EpisodeStepCollator
+    # 按需覆盖。曾经 __call__ 引用 self.attach_slots 但只有子类赋值——非 episode
+    # 训练自流式改造后一直没跑过，baseline_blind 首跑即 AttributeError 的根因。
+    attach_slots: bool = False
 
     def __call__(self, instances: Sequence[Dict]) -> Dict[str, torch.Tensor]:
         input_ids, labels = tuple(
@@ -1496,6 +1516,8 @@ def train():
 
     global HISTORY_WINDOW
     HISTORY_WINDOW = model_args.history_window  # 数据窗口在 worker fork 前生效
+    global BLIND_POSITION
+    BLIND_POSITION = model_args.blind_position  # 位置盲化在 worker fork 前生效
 
     model = LlavaLlamaAttForCausalLM.from_pretrained(
         model_args.model_name_or_path,

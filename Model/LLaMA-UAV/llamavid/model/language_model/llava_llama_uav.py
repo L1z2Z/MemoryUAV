@@ -323,35 +323,43 @@ class LlavaLlamaAttForCausalLM(LlamaUAVForCausalLM, LLaMAVIDMetaForCausalLM):
                 and self.memory_module.mode == "every_frame"
             ):
                 raw_wp = hidden_states[labels == WAYPOINT_LABEL_TOKEN]  # [B, D]
+
                 if slot_starts is not None:
-                    new_slots = slot_ids[slot_starts].tolist()  # 本步新 ep 顶入的槽位
+                    new_slots = slot_ids[slot_starts].tolist()  # slots where new episode starts
                     if new_slots:
-                        self.memory_module.reset_memory(new_slots)  # 只清这些槽
+                        self.memory_module.reset_memory(
+                            new_slots
+                        )  # reset the memory of new episodes' slots
+
                 fused_wp = self.memory_module.integrate_memory(raw_wp)
                 predicted_waypoints = self.forward_waypoint(fused_wp)
                 self.memory_module.store_memory(raw_wp)
+
             elif (
                 self.memory_module.memory_type == "hidden_states"
                 and self.memory_module.mode == "every_frame"
             ):
-                # 布尔索引返回展平的 [B*n, D]：先确认每行 obs token 数一致，再 view 回 [B, n, D]
                 obs_counts = (labels == OBS_LABEL_TOKEN).sum(dim=1)
                 assert (
                     int(obs_counts.min().item()) == int(obs_counts.max().item())
                     and int(obs_counts[0].item()) > 0
                 ), f"各行 obs token 数不一致（pad 行错位？）: {obs_counts.tolist()}"
                 n_obs = int(obs_counts[0].item())
+
                 obs_hidden_states = hidden_states[labels == OBS_LABEL_TOKEN].view(
                     hidden_states.shape[0], n_obs, -1
                 )  # [B, n, D]
                 raw_wp = hidden_states[labels == WAYPOINT_LABEL_TOKEN]  # [B, D]
+
                 if slot_starts is not None:
                     new_slots = slot_ids[slot_starts].tolist()
                     if new_slots:
                         self.memory_module.reset_memory(new_slots)
+
                 fused_wp = self.memory_module.integrate_memory(raw_wp)
                 predicted_waypoints = self.forward_waypoint(fused_wp)
                 self.memory_module.store_memory(obs_hidden_states)
+
             elif (
                 self.memory_module.memory_type == "hidden_states"
                 and self.memory_module.mode == "key_frame"
@@ -367,7 +375,6 @@ class LlavaLlamaAttForCausalLM(LlamaUAVForCausalLM, LLaMAVIDMetaForCausalLM):
                     if new_slots:
                         self.memory_module.reset_memory(new_slots)
                         if instructions_units is not None:
-                            # 新 episode：编码 instruction units 并缓存到对应槽位
                             encoded_instructions_units = self.encode_instruction_units(
                                 instructions_units
                             )  # [B][num_units][D]，no_grad + detach
@@ -376,7 +383,6 @@ class LlavaLlamaAttForCausalLM(LlamaUAVForCausalLM, LLaMAVIDMetaForCausalLM):
 
                 gate_logits = self.memory_module.compute_gate(obs_hidden_states, slot_list)  # [B]
 
-                # 逐帧音量：w_t 同时作为当前帧融合系数与存储门控（上方已算好）
                 fused_wp = self.memory_module.integrate_memory(raw_wp, w=torch.sigmoid(gate_logits))
                 predicted_waypoints = self.forward_waypoint(fused_wp)
                 self.memory_module.store_memory(
@@ -405,6 +411,7 @@ class LlavaLlamaAttForCausalLM(LlamaUAVForCausalLM, LLaMAVIDMetaForCausalLM):
                             [self.memory_module.encoded_instructions_units[s] for s in slot_list],
                             unit_ids,
                         )
+
             elif (
                 self.memory_module.memory_type == "waypoint_feat"
                 and self.memory_module.mode == "key_frame"

@@ -71,6 +71,9 @@ class CommonArguments:
     # eval 侧 history 帧窗口（50=旧行为；1=只留当前位置——与训练侧 --history_window 配套，
     # nohist 模型 eval 必须置 1，否则 train/eval 不一致）
     history_window: int = field(default=50)
+    # 位置盲化（与训练侧 --blind_position 配套，blind 系模型必须置 True）：prompt
+    # cur_pos 置零 + historys 重锚到窗口首帧，关闭"起点系里程"捷径
+    blind_position: bool = field(default=False)
 
     dataset_path: Optional[str] = field(default=None)
     eval_json_path: Optional[str] = field(default=None)

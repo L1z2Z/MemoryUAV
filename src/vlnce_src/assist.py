@@ -104,7 +104,10 @@ class Assist:
                 wp = np.array(wps[k], dtype=float)
                 if stop_and_climb:
                     wp[0], wp[1] = cur[0], cur[1]  # 取消水平推进
-                wp[2] = max(wp[2], cur[2] + 2.0)  # 至少爬升 2m
+                # NED 下 z 越小越高：至少爬升 2m 应取 min(cur-2)。原 max(cur+2)
+                # 是符号反了的"下潜 2m"——counting 固定出生点下方 1.96m 有灌木，
+                # 触发后直接扎进灌木（down 相机 100% 零值→误判坠机），19/19 全灭。
+                wp[2] = min(wp[2], cur[2] - 2.0)
                 wps[k] = wp.tolist()
         return waypoints_world
 
