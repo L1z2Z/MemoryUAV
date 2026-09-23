@@ -418,6 +418,11 @@ class LlavaLlamaAttForCausalLM(LlamaUAVForCausalLM, LLaMAVIDMetaForCausalLM):
             ):
                 # 封存：软门控/单元对齐依赖 obs 级记忆内容，key_frame 只支持 hidden_states
                 raise NotImplementedError("key_frame mode only supports memory_type=hidden_states")
+            else:
+                raise NotImplementedError(
+                    f"Unsupported memory_type={self.memory_module.memory_type} "
+                    f"and mode={self.memory_module.mode}"
+                )
             """----------------------------------------------------------"""
         else:
             """----------- original module without memory ---------"""

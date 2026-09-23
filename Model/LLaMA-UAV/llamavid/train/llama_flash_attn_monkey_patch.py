@@ -217,6 +217,10 @@ def _prepare_decoder_attention_mask_inference(
 
 
 def replace_llama_attn_with_flash_attn(inference=False):
+    # 无 CUDA 环境（如 CPU 上跑 merge/verify 工具）直接跳过：flash-attn 本就只在 GPU
+    # 上可用，保持默认注意力实现即可（torch.cuda.get_device_capability() 无卡即抛错）
+    if not torch.cuda.is_available():
+        return
     cuda_major, cuda_minor = torch.cuda.get_device_capability()
     if cuda_major < 8:
         warnings.warn(

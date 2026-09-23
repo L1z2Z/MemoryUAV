@@ -964,17 +964,20 @@ class LazySupervisedDataset(Dataset):
                 if u.get("traj_idx") == traj_row:
                     is_mp, unit_id = 1, uid
                     break
-            # 软门控目标（时间标签平滑）：mp=1；mp 后一帧 0.5；mp 前 1/2/3 帧 0.6/0.4/0.2
+            # 软门控目标（时间标签平滑）：mp=1；mp 前方渐强 1/2/3/4 帧 0.9/0.7/0.5/0.2
+            # （取最近的前方 mp，elif 链）；mp 后一帧 0.2（决策已过，快速回落）
             gate_target = float(is_mp)
             mp_rows = {u["traj_idx"] for u in instruction_units if u.get("traj_idx") is not None}
             if traj_row + 1 in mp_rows:
-                gate_target = max(gate_target, 0.6)
+                gate_target = max(gate_target, 0.9)
             elif traj_row + 2 in mp_rows:
-                gate_target = max(gate_target, 0.4)
+                gate_target = max(gate_target, 0.7)
             elif traj_row + 3 in mp_rows:
+                gate_target = max(gate_target, 0.5)
+            elif traj_row + 4 in mp_rows:
                 gate_target = max(gate_target, 0.2)
             if traj_row - 1 in mp_rows:
-                gate_target = max(gate_target, 0.5)
+                gate_target = max(gate_target, 0.2)
 
         # 注：实测完整指令 p99 prompt ≈ 700 tokens < model_max_length 2048，
         # 无截断，且含动作/转向语义（units 的 environment 串只有地标描述），

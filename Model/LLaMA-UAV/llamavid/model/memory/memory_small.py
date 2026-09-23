@@ -134,7 +134,10 @@ class MemorySmall(nn.Module):
             self.bank_gt[slot_id] = None
 
     def store_memory(
-        self, memory: torch.Tensor, w: Optional[torch.Tensor] = None, is_mp: Optional[torch.Tensor] = None
+        self,
+        memory: torch.Tensor,
+        w: Optional[torch.Tensor] = None,
+        is_mp: Optional[torch.Tensor] = None,
     ) -> None:
         if self.memory_type == "waypoint_feat":
             assert memory.dim() == 2, "waypoint_feat should be of shape [B, D]"
@@ -175,7 +178,9 @@ class MemorySmall(nn.Module):
                 if is_mp is not None and bool(is_mp[i].item()):
                     gt_i = memory[i : i + 1]
                     self.bank_gt[i] = (
-                        gt_i if self.bank_gt[i] is None else torch.cat([self.bank_gt[i], gt_i], dim=0)
+                        gt_i
+                        if self.bank_gt[i] is None
+                        else torch.cat([self.bank_gt[i], gt_i], dim=0)
                     )
 
         else:
@@ -184,7 +189,7 @@ class MemorySmall(nn.Module):
     def _frame_bias(
         self, slot: int, bank_override: Optional[torch.Tensor] = None
     ) -> Optional[torch.Tensor]:
-        """key_frame 检索偏置（逐帧，[T]）：β·max_u cos(W_mem·mem_t, W_unit·unit_u) + γ·log(w_t)。
+        """key_frame 检索偏置(逐帧，[T]):β·max_u cos(W_mem·mem_t, W_unit·unit_u) + γ·log(w_t)。
 
         W_mem/W_unit 是当前步参数作用于 detach 的 bank 内容/unit 嵌入——投影本身可微，
         由 waypoint loss 经偏置路径端到端训练。无 units 时对齐项为 0。
@@ -233,7 +238,11 @@ class MemorySmall(nn.Module):
         for i in range(self.batch_size):
             bank_i = self.bank[i]
             bank_override = None
-            if use_gt and getattr(self, "bank_gt", None) is not None and self.bank_gt[i] is not None:
+            if (
+                use_gt
+                and getattr(self, "bank_gt", None) is not None
+                and self.bank_gt[i] is not None
+            ):
                 bank_i = self.bank_gt[i]
                 bank_override = bank_i
             if bank_i is None:

@@ -1,14 +1,19 @@
 #!/bin/bash
-# memB2_blind（v4 配方 blind 版）：baseline_B2_blind-merged 底座（hist 训练）+
-# history_window 50 + v3/v4 记忆配方原封不动（逐帧音量 w / align 证据 λ / pw=1 BCE /
-# gate 暖启 0.05 / GT 库退火到 0），唯一差异 = --blind_position True。
-# 盲化后模型想知道"飞到第几个地标/到没到回访点"，只能靠 ①窗口内局部里程（≤50 帧
-# ~100m，短 episode 才够用）②记忆 bank 里存过的地标帧特征——这正是记忆模块被迫
-# 上岗的实验设计（对应非 blind 的 train_memB2_v4.sh）。
-# ⚠ 前置 1：train_baseline_B2_blind.sh 已训练并 merge 出 work_dirs/baseline_B2_blind-merged。
+# memB2_blind（v4 配方 blind 版）：baseline_B2_nohist_blind-merged 底座（seq+pea LoRA
+# 适配后的 blind 底座，与基线臂共享同一前两级——两臂唯一分叉 = 记忆模块+history 窗口，
+# 消融归因干净）+ history_window 50 + v3/v4 记忆配方原封不动（逐帧音量 w / align 证据 λ /
+# pw=1 BCE / gate 暖启 0.05 / GT 库退火到 0），唯一差异 = --blind_position True。
+# v4 冻结 LLM（lora off + freeze_backbone），nohist 底座的 LoRA 合并权重即冻结后的 LLM。
+# w1 底座→w50 记忆训练无窗口跳变问题：historys 只进 waypoint head（v4 里本就重训），
+# LLM 的 prompt 侧输入两种窗口下完全一致。与非 blind v4（基于 seq+pea 适配的
+# baseline_B2-merged）血缘结构对齐。
+# 遗留不对称（沿袭非 blind 家族设计，方向对基线有利=保守）：任务 finetune 阶段 B2 继续
+# LoRA 适配 LLM 而 memB2 全程冻结 LLM。
+# ⚠ 前置 1：train_baseline_B2_nohist_blind.sh 已训练并 merge 出
+#   work_dirs/baseline_B2_nohist_blind-merged。
 # ⚠ 前置 2：换底座必须重算 unit 嵌入缓存（一次性，LLM 冻结、嵌入只取决于底座权重）：
 #   cd Model/LLaMA-UAV && CUDA_VISIBLE_DEVICES=<空闲卡> python tools/precompute_unit_embeddings.py \
-#       --model_path work_dirs/baseline_B2_blind-merged \
+#       --model_path work_dirs/baseline_B2_nohist_blind-merged \
 #       --dataset_root /data6/shared/TravelUAV_memory/ \
 #       --output /data2/shared/xrf/TravelUAV/workdirs/unit_embed_cache_blind_alltasks.pt \
 #       --gpu 0
@@ -29,7 +34,7 @@ deepspeed \
     --dataset_path /data6/shared/TravelUAV_memory/ \
     --output_dir /data2/shared/xrf/TravelUAV/workdirs/memory_key_frame--on_B2_blind_v4--TravelUAV_memory \
     --deepspeed $model_dir/scripts/zero2_offload.json \
-    --model_name_or_path $model_dir/work_dirs/baseline_B2_blind-merged \
+    --model_name_or_path $model_dir/work_dirs/baseline_B2_nohist_blind-merged \
     --version imgsp_uav \
     --freeze_backbone True \
     --is_multimodal True \
