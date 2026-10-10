@@ -91,6 +91,59 @@ class LlavaLlamaAttForCausalLM(LlamaUAVForCausalLM, LLaMAVIDMetaForCausalLM):
         )
         self.waypoints_output = nn.Linear(64, 4)
 
+        # progress/done 读出头。输入：记忆分支 = concat[fused_wp, retrieved]（检索
+        # 向量直连，绕过 gate·w 乘性抑制）；无记忆分支 = waypoints_fc 同源特征。
+        # 输出 [progress_logit, done_logit]。
+        # ⚠ v1 教训（2026-10-08 memB2_prospective_prog，589 步实测）：头只接 fused_wp
+        # 时 gate·w≈0.003 把记忆对头的可见度压没了，而输入侧无其他进度信息
+        # （blind_position + 50 帧历史窗无里程计）→ 头只能学到类先验（done_loss 恒
+        # 0.33≈全负解、progress_loss 恒 0.25≈常数 0.5 解），且推不开 gate（死锁）。
+        # 检索直连后 done 梯度直接进 memory_attn/检索偏置，"结构上强制用记忆"才
+        # 真正成立：返航到地标时当前观测检索回来的内容（去程同地标帧）才有判别力。
+        # eval 侧不做终止接线：done 的训练效果体现为"在正确位置悬停"（尾巴帧已有
+        # 零位移 waypoint 监督），终止由 eval 现有 stationary-stop（25 sub-frame <2m）
+        # 完成；若接 predict_done 立即终止，会在移动中结束 → legal_stop=False →
+        # SR 反而为 0。
+        _prog_in_mult = (
+            2
+            if (model_args.get("memory_type") or getattr(config, "memory_type", None))
+            else 1
+        )
+        self.progress_head = nn.Sequential(
+            nn.Linear(config.hidden_size * _prog_in_mult, 256),
+            nn.GELU(),
+            nn.Linear(256, 2),
+        )
+
+        # v3（2026-10-08）：waypoint 头的记忆直连投影。fused = q + gate·w·retrieved
+        # 中 gate·w≈0.4%（v1/v2 实测）——真正决定飞行的 waypoint 头对记忆近乎全盲，
+        # 读出头（done/progress）修得再准也改变不了飞行行为（返航 NT=86.5% 的瓶颈
+        # 正是飞行而非停止）。零初始化 Linear：初始严格恒等（v5 warm-start 完整
+        # 保留），waypoint loss 梯度按需推开。老 checkpoint（v5/prog2）无此键 →
+        # 加载警告后保持零 → 行为逐位不变。真正的零初始化在 post_init 之后做
+        # （_init_weights 会把所有 Linear 重置为 normal(0,0.02)）。
+        if model_args.get("memory_type") or getattr(config, "memory_type", None):
+            self.wp_mem_proj = nn.Linear(config.hidden_size, config.hidden_size, bias=False)
+
+        # v3：goal-vector 读出头（输入=retrieved，结构性只依赖记忆）。回归"当前帧→
+        # episode 终点"位移（方向 cosine + 尺度 L1，监督与 waypoint GT 同一目标对齐
+        # 系，由 collator 从 trajectory 免标注构造）。终点对当前观测不可见
+        # （blind_position + 50 帧窗无锚点）→ 该信号只能靠 bank 解，给记忆一个稠密、
+        # 无歧义的任务性压力（done BCE 12% 正率 + 25 个重复合成正例的条件远差于此）。
+        # 输出 [dir_x, dir_y, dir_z, scale]，scale 单位=百米。
+        self.goal_loss_weight = model_args.get("goal_loss_weight", 0.0)
+        use_goal_head = model_args.get("use_goal_head")
+        if use_goal_head is None:
+            use_goal_head = getattr(config, "use_goal_head", False)
+        self.use_goal_head = use_goal_head
+        config.use_goal_head = use_goal_head  # 落盘供 eval/续训识别（老 ckpt 无此键→False）
+        if self.use_goal_head:
+            self.goal_head = nn.Sequential(
+                nn.Linear(config.hidden_size, 256),
+                nn.GELU(),
+                nn.Linear(256, 4),
+            )
+
         self.history_preprocessor = nn.Sequential(
             nn.Linear(3, 4096 // 2),
             nn.ReLU(),
@@ -106,6 +159,14 @@ class LlavaLlamaAttForCausalLM(LlamaUAVForCausalLM, LLaMAVIDMetaForCausalLM):
         self.align_loss_weight = model_args.get("align_loss_weight", 0.5)
         # mp 决策帧 waypoint loss 加权（1=不加权旧行为；记忆任务用 10）
         self.mp_loss_boost = model_args.get("mp_loss_boost", 1.0)
+        # progress/done 读出头损失权重与总开关（0/False=旧行为，不计算不保存监督）
+        self.progress_loss_weight = model_args.get("progress_loss_weight", 0.0)
+        self.done_loss_weight = model_args.get("done_loss_weight", 0.0)
+        use_progress_head = model_args.get("use_progress_head")
+        if use_progress_head is None:
+            use_progress_head = getattr(config, "use_progress_head", False)
+        self.use_progress_head = use_progress_head
+        config.use_progress_head = use_progress_head  # 落盘供 eval/续训识别（老 ckpt 无此键→False）
 
         # 训练侧：from_pretrained 传 kwarg 优先；eval 侧：从 checkpoint config 恢复
         # （老 checkpoint config 无此字段 → 默认 waypoint_feat，走原分支，行为不变）
@@ -133,6 +194,10 @@ class LlavaLlamaAttForCausalLM(LlamaUAVForCausalLM, LLaMAVIDMetaForCausalLM):
 
         # Initialize weights and apply final processing
         self.post_init()
+        # wp_mem_proj 零初始化必须在 post_init 之后：post_init 的 _init_weights 会把
+        # 所有 nn.Linear 重置为 normal(0, initializer_range)，构造期置零会被覆盖。
+        if hasattr(self, "wp_mem_proj"):
+            nn.init.zeros_(self.wp_mem_proj.weight)
 
     def get_special_token_id(self, special_token_dict):
         self.special_token_dict = special_token_dict
@@ -239,6 +304,12 @@ class LlavaLlamaAttForCausalLM(LlamaUAVForCausalLM, LLaMAVIDMetaForCausalLM):
         gate_targets: Optional[
             torch.Tensor
         ] = None,  # [B] 软门控目标（mp=1，邻域 0.5/0.6/0.4/0.2；None 则用 is_mp）
+        is_tail: Optional[torch.Tensor] = None,  # [B] 合成尾巴帧标记（不入库、不进 BCE/对齐监督）
+        progress_targets: Optional[torch.Tensor] = None,  # [B] 帧进度真值 0→1（首帧0 末帧1 尾巴1）
+        done_targets: Optional[torch.Tensor] = None,  # [B] 是否 episode 末点（末真帧/尾巴=1）
+        goal_dirs: Optional[torch.Tensor] = None,  # [B,3] 终点方向真值（目标对齐系；|d|<1m 行无效置零）
+        goal_scales: Optional[torch.Tensor] = None,  # [B] 终点距离真值（百米单位；尾巴帧=0）
+        goal_dir_masks: Optional[torch.Tensor] = None,  # [B] 方向损失掩码（终点距离>1m 才有方向监督）
     ) -> Union[Tuple, CausalLMOutputWithPastUAV]:
         # import pdb; pdb.set_trace()
         output_attentions = (
@@ -331,9 +402,14 @@ class LlavaLlamaAttForCausalLM(LlamaUAVForCausalLM, LLaMAVIDMetaForCausalLM):
                             new_slots
                         )  # reset the memory of new episodes' slots
 
-                fused_wp = self.memory_module.integrate_memory(raw_wp)
-                predicted_waypoints = self.forward_waypoint(fused_wp)
+                fused_wp, retrieved_wp = self.memory_module.integrate_memory(raw_wp)
+                wp_proj = self.wp_mem_proj(retrieved_wp)  # v3 记忆直连（零初始化起步）
+                predicted_waypoints = self.forward_waypoint(fused_wp + wp_proj)
                 self.memory_module.store_memory(raw_wp)
+                if self.training:
+                    with torch.no_grad():
+                        self._last_mem_mag = (fused_wp - raw_wp).abs().mean()
+                        self._last_wp_proj_mag = wp_proj.abs().mean()
 
             elif (
                 self.memory_module.memory_type == "hidden_states"
@@ -356,9 +432,13 @@ class LlavaLlamaAttForCausalLM(LlamaUAVForCausalLM, LLaMAVIDMetaForCausalLM):
                     if new_slots:
                         self.memory_module.reset_memory(new_slots)
 
-                fused_wp = self.memory_module.integrate_memory(raw_wp)
-                predicted_waypoints = self.forward_waypoint(fused_wp)
+                fused_wp, retrieved_wp = self.memory_module.integrate_memory(raw_wp)
+                wp_proj = self.wp_mem_proj(retrieved_wp)  # v3 记忆直连（零初始化起步）
+                predicted_waypoints = self.forward_waypoint(fused_wp + wp_proj)
                 self.memory_module.store_memory(obs_hidden_states)
+                if self.training:
+                    with torch.no_grad():
+                        self._last_mem_mag = (fused_wp - raw_wp).abs().mean()
 
             elif (
                 self.memory_module.memory_type == "hidden_states"
@@ -374,20 +454,38 @@ class LlavaLlamaAttForCausalLM(LlamaUAVForCausalLM, LLaMAVIDMetaForCausalLM):
                     new_slots = slot_ids[slot_starts].tolist()
                     if new_slots:
                         self.memory_module.reset_memory(new_slots)
-                        if instructions_units is not None:
-                            encoded_instructions_units = self.encode_instruction_units(
-                                instructions_units
-                            )  # [B][num_units][D]，no_grad + detach
-                            if encoded_instructions_units is not None:
-                                self.memory_module.set_units(slot_list, encoded_instructions_units)
+                # units 注册与 reset 解耦（每步注册，set_units 幂等：同一 episode
+                # 的每行携带同一 units 文本，重写同值）。resume 时 HF 的数据跳过
+                # （skip_first_batches）不经过 forward，跨断点在飞的 episode 会错过
+                # frame==1 行的注册窗口，slot 无 units → w≡σ(20)=1、BCE/InfoNCE
+                # 全跳过（实测 resume 后 gate_loss/align_loss 恒 0）——每步注册
+                # 使其在本步即自愈，不再等下一次 episode 换代
+                if instructions_units is not None:
+                    encoded_instructions_units = self.encode_instruction_units(
+                        instructions_units
+                    )  # [B][num_units][D]，no_grad + detach
+                    if encoded_instructions_units is not None:
+                        self.memory_module.set_units(slot_list, encoded_instructions_units)
 
                 gate_logits = self.memory_module.compute_gate(obs_hidden_states, slot_list)  # [B]
+                w_now = torch.sigmoid(gate_logits)
 
-                fused_wp = self.memory_module.integrate_memory(raw_wp, w=torch.sigmoid(gate_logits))
-                predicted_waypoints = self.forward_waypoint(fused_wp)
+                fused_wp, retrieved_wp = self.memory_module.integrate_memory(raw_wp, w=w_now)
+                wp_proj = self.wp_mem_proj(retrieved_wp)  # v3 记忆直连（零初始化起步）
+                predicted_waypoints = self.forward_waypoint(fused_wp + wp_proj)
+                # 合成尾巴帧（episode_tail_steps 重复末帧）不入库：同一特征重复 25 份
+                # 会垄断检索，且 mp 帧的尾巴会向 GT bank 重复写入
+                store_mask = (is_tail == 0) if is_tail is not None else None
                 self.memory_module.store_memory(
-                    obs_hidden_states, torch.sigmoid(gate_logits), is_mp=is_mp
+                    obs_hidden_states, w_now, is_mp=is_mp, store_mask=store_mask
                 )  # is_mp 仅用于 GT bank 写入
+
+                # 训练健康监测（llava_trainer 随 loss 日志输出；瞬时值不做步间平均）
+                if self.training:
+                    with torch.no_grad():
+                        self._last_w_mean = w_now.mean()
+                        self._last_mem_mag = (fused_wp - raw_wp).abs().mean()
+                        self._last_wp_proj_mag = wp_proj.abs().mean()
 
                 # 额外损失，训练时且带 mp 标签时才有
                 if is_mp is not None:
@@ -399,12 +497,19 @@ class LlavaLlamaAttForCausalLM(LlamaUAVForCausalLM, LLaMAVIDMetaForCausalLM):
                         device=gate_logits.device,
                         dtype=torch.bool,
                     )  # [B]
+                    if is_tail is not None:
+                        # 尾巴帧与真末帧特征完全相同但不是决策点，BCE/对齐监督均剔除
+                        units_mask = units_mask & (is_tail == 0)
                     if units_mask.any():
                         aux_gate_loss = self.memory_module.gate_loss(
                             gate_logits[units_mask],
                             (gate_targets if gate_targets is not None else is_mp)[units_mask],
                         )  # 软目标：mp=1，邻域 0.5/0.6/0.4/0.2
                     if unit_ids is not None:
+                        if is_tail is not None:
+                            unit_ids = [
+                                u if t == 0 else None for u, t in zip(unit_ids, is_tail.tolist())
+                            ]
                         # 注意保留行→槽位映射（当前 slot_ids 恒为 [0..B-1]，两者恰好相等）
                         aux_align_loss = self.memory_module.alignment_loss(
                             obs_hidden_states.mean(dim=1),
@@ -429,6 +534,63 @@ class LlavaLlamaAttForCausalLM(LlamaUAVForCausalLM, LLaMAVIDMetaForCausalLM):
             waypoints_feat = hidden_states[labels == WAYPOINT_LABEL_TOKEN]  # [2, 4096] [B, D]
             predicted_waypoints = self.forward_waypoint(waypoints_feat)
             """----------------------------------------------------------"""
+
+        # head 健康监测：waypoints_fc 首层 ReLU 存活率。≈0 意味着 head 输入分布把整层
+        # 打死（预测退化为常数），gate/检索参数的主损失梯度随之恒为 0——2026-09 memB2
+        # 事故根源，此前无任何日志可观测。随 _last_loss_components 进终端/wandb。
+        if self.training:
+            with torch.no_grad():
+                _head_in = fused_wp if slot_ids is not None else waypoints_feat
+                _pre = self.waypoints_fc[0](_head_in.detach())
+                self._last_head_alive = (_pre > 0).float().mean()
+
+        # progress/done 读出：训练时计算 L1/BCE 损失（targets 由 collator 逐帧提供，
+        # 免标注——末真帧+尾巴帧即"任务终点"）；eval 时只暂存 done 概率供诊断。
+        # 记忆分支输入 = concat[fused_wp, retrieved]：retrieved 不经 gate·w 抑制，
+        # done/progress 梯度直达 memory_attn/检索偏置（见 __init__ 的 v1 教训注释）。
+        aux_progress_loss, aux_done_loss = None, None
+        if getattr(self, "use_progress_head", False):
+            if slot_ids is not None:
+                _pd_in = torch.cat([fused_wp, retrieved_wp], dim=-1)  # [B, 2D]
+            else:
+                _pd_in = waypoints_feat
+            _pd = self.progress_head(_pd_in).float()  # [B, 2]（bf16→fp32 算损失）
+            with torch.no_grad():
+                self._last_done_probs = torch.sigmoid(_pd[:, 1]).detach()  # [B]
+            if self.training:
+                if progress_targets is not None:
+                    aux_progress_loss = F.l1_loss(
+                        torch.sigmoid(_pd[:, 0]), progress_targets.to(_pd.dtype)
+                    )
+                if done_targets is not None:
+                    aux_done_loss = F.binary_cross_entropy_with_logits(
+                        _pd[:, 1], done_targets.to(_pd.dtype)
+                    )
+
+        # v3：goal-vector 读出（输入=retrieved，结构性只依赖记忆；无记忆分支不参与）。
+        # 损失形式与 waypoint 监督一致：方向 cosine（终点距离<1m 的行无效——尾巴帧
+        # 位移≈0 方向未定义）+ 尺度 L1（百米单位）。eval 只暂存预测供诊断。
+        aux_goal_loss = None
+        if getattr(self, "use_goal_head", False) and slot_ids is not None:
+            _gd = self.goal_head(retrieved_wp).float()  # [B, 4]（bf16→fp32 算损失）
+            with torch.no_grad():
+                self._last_goal_scale_pred = _gd[:, 3].detach()  # [B]（诊断用）
+            if self.training:
+                _l1 = None
+                if goal_scales is not None:
+                    _l1 = F.l1_loss(_gd[:, 3], goal_scales.to(_gd.dtype))
+                _cos = None
+                if goal_dirs is not None and goal_dir_masks is not None:
+                    _mask = goal_dir_masks.to(_gd.dtype)
+                    if _mask.sum() > 0:
+                        _cos_row = 1 - F.cosine_similarity(
+                            _gd[:, :3], goal_dirs.to(_gd.dtype), dim=-1
+                        )
+                        _cos = (_cos_row * _mask).sum() / _mask.sum().clamp(min=1.0)
+                if _cos is not None:
+                    aux_goal_loss = _cos
+                if _l1 is not None:
+                    aux_goal_loss = _l1 if aux_goal_loss is None else aux_goal_loss + _l1
 
         _t4 = _time.perf_counter()
         acc = getattr(self, "_fwd_phase_acc", None)
@@ -556,6 +718,14 @@ class LlavaLlamaAttForCausalLM(LlamaUAVForCausalLM, LLaMAVIDMetaForCausalLM):
                 loss = loss + self.gate_loss_weight * aux_gate_loss
             if aux_align_loss is not None:
                 loss = loss + self.align_loss_weight * aux_align_loss
+            # progress/done 读出损失（结构上强制用记忆的任务信号）
+            if aux_progress_loss is not None:
+                loss = loss + self.progress_loss_weight * aux_progress_loss
+            if aux_done_loss is not None:
+                loss = loss + self.done_loss_weight * aux_done_loss
+            # v3 goal-vector 损失（稠密、免标注、原理上只能靠记忆解的几何监督）
+            if aux_goal_loss is not None:
+                loss = loss + self.goal_loss_weight * aux_goal_loss
 
             # 损失分量暂存（llava_trainer 读取后随 loss 一起进终端日志/wandb）
             self._last_loss_components = {
@@ -570,6 +740,31 @@ class LlavaLlamaAttForCausalLM(LlamaUAVForCausalLM, LLaMAVIDMetaForCausalLM):
                     if aux_align_loss is not None
                     else hidden_states.new_zeros(())
                 ),
+                "progress_loss": (
+                    aux_progress_loss.detach().clone()
+                    if aux_progress_loss is not None
+                    else hidden_states.new_zeros(())
+                ),
+                "done_loss": (
+                    aux_done_loss.detach().clone()
+                    if aux_done_loss is not None
+                    else hidden_states.new_zeros(())
+                ),
+                "goal_loss": (
+                    aux_goal_loss.detach().clone()
+                    if aux_goal_loss is not None
+                    else hidden_states.new_zeros(())
+                ),
+                # 训练健康仪表（瞬时值）：head_alive=ReLU 存活率；mem_mag=|fused-raw|
+                # （记忆注入幅度）；w_mean=当前帧软门控均值（scorer 健康度）；
+                # wp_proj_mag=waypoint 头记忆直连的注入幅度（v3 从 0 起步，被任务
+                # 信号推开则上升——waypoint 头真正开始用记忆的判据）
+                "head_alive": self._last_head_alive.detach().clone(),
+                "mem_mag": getattr(self, "_last_mem_mag", hidden_states.new_zeros(())).detach(),
+                "w_mean": getattr(self, "_last_w_mean", hidden_states.new_zeros(())).detach(),
+                "wp_proj_mag": getattr(
+                    self, "_last_wp_proj_mag", hidden_states.new_zeros(())
+                ).detach(),
             }
 
         if return_waypoints:

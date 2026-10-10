@@ -114,6 +114,17 @@ class ModelArguments:
     memory_mode: Optional[str] = field(default=None)  # "every_frame" or "key_frame"
     gate_loss_weight: float = field(default=0.5)  # key_frame 软门控 BCE 权重 λ1
     align_loss_weight: float = field(default=0.5)  # key_frame 单元对齐 InfoNCE 权重 λ2
+    use_progress_head: bool = field(
+        default=False
+    )  # progress/done 读出头（False=旧行为：不建损失、eval 不读概率）
+    progress_loss_weight: float = field(default=0.5)  # progress L1 权重（帧进度 0→1）
+    done_loss_weight: float = field(default=1.0)  # done BCE 权重（末真帧+尾巴=任务终点）
+    use_goal_head: bool = field(
+        default=False
+    )  # v3 goal-vector 读出头（输入=retrieved 只依赖记忆；False=旧行为不建头不监督）
+    goal_loss_weight: float = field(
+        default=0.5
+    )  # goal 损失权重（终点方向 cosine + 距离 L1，稠密免标注）
     unit_embed_cache_path: Optional[str] = field(
         default=None
     )  # 离线 units 嵌入缓存（tools/precompute_unit_embeddings.py 生成）
@@ -1176,6 +1187,18 @@ class LazySupervisedDataset(Dataset):
             history_waypoint = transform_point(history_waypoint, rotation_matrix)
             waypoint = transform_point(waypoint, rotation_matrix)
 
+            # v3 goal-vector 真值：当前帧→episode 终点位移（与 waypoint 监督同一目标
+            # 对齐系 rotation_matrix）。免标注由 trajectory 直接构造；合成尾巴帧重复
+            # 末帧 → 位移=0、方向无效（mask=0，与 done=1 语义自洽：到了终点）。
+            # scale 用百米单位（episode 量级数百米 → 初始 L1 O(1)，与 waypoint loss 同量级）。
+            goal_vec = (
+                np.asarray(ori_sources[0]["trajectory"][-1][:3])
+                - trajectory_data[frame_num - 1, 0:3]
+            )
+            goal_vec = transform_point(goal_vec, rotation_matrix)
+            goal_dist = float(np.linalg.norm(goal_vec))
+            goal_dir = goal_vec / goal_dist if goal_dist > 1.0 else np.zeros(3)
+
             use_angle = True
             if use_angle:
                 waypoint = waypoint2angle(waypoint)
@@ -1193,6 +1216,14 @@ class LazySupervisedDataset(Dataset):
                 data_dict["gate_target"] = torch.tensor(gate_target).view(-1)  # 软门控目标
                 data_dict["unit_id"] = unit_id  # int 或 None（非 mp 帧）
                 data_dict["units_text"] = units_text  # List[str]（unit['environment']）
+            # v3 goal-vector 真值（有无 units 均附带；use_goal_head=False 时 forward 忽略）
+            data_dict["goal_dir"] = torch.tensor(goal_dir, dtype=torch.float32).view(-1)
+            data_dict["goal_scale"] = torch.tensor(
+                goal_dist / 100.0, dtype=torch.float32
+            ).view(-1)
+            data_dict["goal_dir_mask"] = torch.tensor(
+                1.0 if goal_dist > 1.0 else 0.0, dtype=torch.float32
+            ).view(-1)
 
         elif "start_frame" in ori_sources[0]:
             data_dict["image"] = image
@@ -1228,16 +1259,31 @@ class EpisodeStepDataset(LazySupervisedDataset):
         self.data_args = data_args
         self.steps = steps
         self.attach_slots = attach_slots
+        # 每 episode 的真帧数（progress/done 目标用；"json" 为 episode 唯一键，
+        # 与 build_episode_schedule 的分组键一致）
+        self._ep_frame_count = {}
+        for e in list_data_dict:
+            self._ep_frame_count[e["json"]] = self._ep_frame_count.get(e["json"], 0) + 1
 
     def __len__(self):
         return len(self.steps)
 
     def __getitem__(self, t):
         frames = []
-        for slot_id, flat_idx in self.steps[t]:
+        for slot_id, flat_idx, is_tail in self.steps[t]:
             item = self._build_frame_item(flat_idx)
             if self.attach_slots:  # 无记忆基线（memory_mode=none）不注入槽位 → 走原始分支
                 item["slot_id"] = torch.tensor(slot_id)
+                item["is_tail"] = torch.tensor(float(is_tail))
+                # progress/done 目标（免标注）：progress=帧序/真帧数（首帧0→末帧1），
+                # done=1 ⟺ 末真帧或合成尾巴（尾巴重复末帧，frame_num==T 自然覆盖，
+                # is_tail 条件兜底）。末真帧位置即任务终点——这正是 done 头要学会
+                # 识别、且只有记忆才能回答的信号
+                src = self.list_data_dict[flat_idx]
+                T = self._ep_frame_count[src["json"]]
+                f = int(item["frame_num"])
+                item["progress_target"] = min(max((f - 1) / max(T - 1, 1), 0.0), 1.0)
+                item["done_target"] = 1.0 if (f >= T or is_tail) else 0.0
             frames.append(item)
         return frames
 
@@ -1262,14 +1308,16 @@ def build_episode_schedule(list_data_dict, num_slots, seed=0, rank=0, world_size
         step = []
         for s in range(num_slots):
             if slots[s] is None and queue:
-                slots[s] = [queue.popleft(), 0, tail_steps]  # 新 ep 顶入：[ep, ptr, 尾巴余量]
+                slots[s] = [queue.popleft(), 0, tail_steps, False]  # [ep, ptr, 尾巴余量, 下帧是否尾巴]
             if slots[s] is not None:
-                ep, ptr, tail_left = slots[s]
-                step.append((s, ep[1][ptr]))
+                ep, ptr, tail_left, is_tail = slots[s]
+                step.append((s, ep[1][ptr], is_tail))
                 if ptr + 1 < len(ep[1]):
-                    slots[s] = [ep, ptr + 1, tail_left]
+                    slots[s] = [ep, ptr + 1, tail_left, False]
                 elif tail_left > 0:
-                    slots[s] = [ep, ptr, tail_left - 1]  # 合成尾巴：重复末帧
+                    # 合成尾巴：重复末帧（真末帧首次出现时 is_tail=False，重复帧 True——
+                    # 标记随 item 下发，记忆侧据此不入库、不进 BCE/对齐监督）
+                    slots[s] = [ep, ptr, tail_left - 1, True]
                 else:
                     slots[s] = None  # 放完→槽清空
         if step:
@@ -1341,18 +1389,44 @@ class DataCollatorForSupervisedDataset(object):
             batch["slot_starts"] = torch.tensor(
                 [int(instance["frame_num"]) == 1 for instance in instances]
             )
+            # 合成尾巴帧标记（is_tail=1：重复末帧）。.get 兜底——老 item 无此键
+            batch["is_tail"] = torch.tensor(
+                [float(instance.get("is_tail", 0.0)) for instance in instances]
+            )
+            # progress/done 读出头目标（同上 .get 兜底）
+            batch["progress_targets"] = torch.tensor(
+                [float(instance.get("progress_target", 0.0)) for instance in instances]
+            )
+            batch["done_targets"] = torch.tensor(
+                [float(instance.get("done_target", 0.0)) for instance in instances]
+            )
+            # v3 goal-vector 真值（同上 .get 兜底；非 image_feature_path 数据无此键自动跳过）
+            if any("goal_dir" in instance for instance in instances):
+                batch["goal_dirs"] = torch.stack(
+                    [
+                        instance.get("goal_dir", torch.zeros(3, dtype=torch.float32))
+                        for instance in instances
+                    ]
+                )
+                batch["goal_scales"] = torch.tensor(
+                    [float(instance.get("goal_scale", 0.0)) for instance in instances]
+                )
+                batch["goal_dir_masks"] = torch.tensor(
+                    [float(instance.get("goal_dir_mask", 0.0)) for instance in instances]
+                )
 
-        # ---- key_frame 辅助监督（instruction_units 存在时；老数据无这些字段自动跳过） ----
-        if "units_text" in instances[0] and instances[0]["units_text"] is not None:
+        # ---- key_frame 辅助监督（逐行判断；老数据/无 units 的 episode 无这些字段自动跳过。
+        # 此前只看 instances[0]，第 0 行恰好无 units 时整 batch 监督被静默丢弃） ----
+        if any(instance.get("units_text") is not None for instance in instances):
             batch["is_mp"] = torch.tensor(
-                [float(instance["is_mp"]) for instance in instances]
+                [float(instance.get("is_mp", 0.0)) for instance in instances]
             )
             batch["gate_targets"] = torch.tensor(
-                [float(instance["gate_target"]) for instance in instances]
+                [float(instance.get("gate_target", 0.0)) for instance in instances]
             )
-            batch["unit_ids"] = [instance["unit_id"] for instance in instances]
+            batch["unit_ids"] = [instance.get("unit_id") for instance in instances]
             batch["instructions_units"] = self._tokenize_units(
-                [instance["units_text"] for instance in instances]
+                [instance.get("units_text") for instance in instances]
             )
 
         return batch
@@ -1532,6 +1606,11 @@ def train():
         align_loss_weight=model_args.align_loss_weight,
         mp_loss_boost=model_args.mp_loss_boost,
         memory_gate_init=model_args.memory_gate_init,
+        use_progress_head=model_args.use_progress_head,
+        progress_loss_weight=model_args.progress_loss_weight,
+        done_loss_weight=model_args.done_loss_weight,
+        use_goal_head=model_args.use_goal_head,
+        goal_loss_weight=model_args.goal_loss_weight,
         gt_bank_ratio_floor=model_args.gt_bank_ratio_floor,
         config=config,
         cache_dir=training_args.cache_dir,
@@ -1548,6 +1627,23 @@ def train():
             f"{model.memory_module.gate.item():.4f} -> {model_args.memory_gate_init}"
         )
         model.memory_module.gate.data.fill_(float(model_args.memory_gate_init))
+
+    # wp_mem_proj 零初始化兜底：from_pretrained 的 _fast_init 会对 checkpoint 缺失的
+    # 子模块重跑 _init_weights（normal(0,0.02)），__init__ 里 post_init 后的置零会被
+    # 覆盖——prog3 首跑实测 step0 wp_proj_mag=16.6（应为 0），前 ~300 步 waypoint_loss
+    # 被随机注入抬高（5.2→2.15 后自行回落）。缺键（v5 等老底座）→ 加载后显式置零
+    # 恢复严格恒等；含键（prog3+ 训练产物续训）→ 保留训练值。
+    if hasattr(model, "wp_mem_proj"):
+        _idx = os.path.join(model_args.model_name_or_path, "pytorch_model.bin.index.json")
+        _has_wp_key = os.path.exists(_idx) and any(
+            "wp_mem_proj" in k for k in json.load(open(_idx))["weight_map"]
+        )
+        if not _has_wp_key:
+            rank0_print(
+                f"[wp-mem-proj] checkpoint 缺键，重置零初始化: "
+                f"|w|={model.wp_mem_proj.weight.abs().mean().item():.4f} -> 0"
+            )
+            torch.nn.init.zeros_(model.wp_mem_proj.weight)
 
     # 离线 units 嵌入缓存：命中则训练步内无需跑 7B 前向（省时 + 显存友好）
     if model_args.unit_embed_cache_path and os.path.exists(model_args.unit_embed_cache_path):
@@ -1571,16 +1667,6 @@ def train():
         model = prepare_model_for_kbit_training(
             model, use_gradient_checkpointing=training_args.gradient_checkpointing
         )
-
-    if training_args.gradient_checkpointing:
-        if hasattr(model, "enable_input_require_grads"):
-            model.enable_input_require_grads()
-        else:
-
-            def make_inputs_require_grad(module, input, output):
-                output.requires_grad_(True)
-
-            model.get_input_embeddings().register_forward_hook(make_inputs_require_grad)
 
     if training_args.lora_enable:
         from peft import LoraConfig, get_peft_model
@@ -1697,6 +1783,19 @@ def train():
         special_tokens_list=["<wp>", "<his>"], tokenizer=tokenizer, model=model
     )
 
+    # reentrant checkpointing 需要 inputs_embeds 带梯度，否则 backward 在 decoder 输入处
+    # 被切断（"None of the inputs have requires_grad=True"）。必须在 embedding resize
+    # 之后注册：resize 会替换 embed_tokens 模块，先注册的 hook 随旧模块失联。
+    if training_args.gradient_checkpointing:
+        if hasattr(model, "enable_input_require_grads"):
+            model.enable_input_require_grads()
+        else:
+
+            def make_inputs_require_grad(module, input, output):
+                output.requires_grad_(True)
+
+            model.get_input_embeddings().register_forward_hook(make_inputs_require_grad)
+
     model.get_special_token_id(
         {
             "<wp>": tokenizer.encode("<wp>")[1],
@@ -1752,6 +1851,19 @@ def train():
         for p in model.waypoints_output.parameters():
             p.requires_grad = True
         for p in model.history_preprocessor.parameters():
+            p.requires_grad = True
+
+    if model_args.use_progress_head:
+        for p in model.progress_head.parameters():
+            p.requires_grad = True
+
+    # v3 新增可训练组件：goal_head（终点读出）+ wp_mem_proj（waypoint 头记忆直连
+    # 零初始化投影——属于记忆通路，随 tune_memory_module 解冻）
+    if model_args.use_goal_head:
+        for p in model.goal_head.parameters():
+            p.requires_grad = True
+    if model_args.tune_memory_module and hasattr(model, "wp_mem_proj"):
+        for p in model.wp_mem_proj.parameters():
             p.requires_grad = True
 
     for name, param in model.named_parameters():

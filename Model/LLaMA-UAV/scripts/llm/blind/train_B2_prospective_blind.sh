@@ -17,7 +17,7 @@ export PYTORCH_CUDA_ALLOC_CONF=garbage_collection_threshold:0.9
 root_dir=/home/hhl/TravelUAV/TravelUAV # TravelUAV directory
 model_dir=$root_dir/Model/LLaMA-UAV
 deepspeed \
-    --include localhost:0,1,2,4,5,6 \
+    --include localhost:0,1,2,3,6,7 \
     --master_port 29207 \
     $model_dir/llamavid/train/train_uav/train_uav_notice.py \
     --data_path $root_dir/data_memory/memory_dataset/prospective/trainset.json \

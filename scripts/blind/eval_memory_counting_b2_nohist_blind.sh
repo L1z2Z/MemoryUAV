@@ -28,7 +28,7 @@ CUDA_VISIBLE_DEVICES=2 python -u $root_dir/src/vlnce_src/eval.py \
     --avoidance_help False \
     --history_window 1 \
     --blind_position True \
-    --maxWaypoints 200 \
+    --maxWaypoints 300 \
     --dataset_path /data6/shared/TravelUAV_memory \
     --eval_save_path /data2/shared/xrf/TravelUAV/eval_results/memory_counting/B2_counting_nohist_blind \
     --model_path /data2/shared/xrf/TravelUAV/workdirs/B2_counting_blind-merged \

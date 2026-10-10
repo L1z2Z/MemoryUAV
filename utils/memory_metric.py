@@ -10,7 +10,12 @@ TravelUAV_memory 记忆基准的过程性评测指标（独立于旧 metric.sh �
 - reached = 去重后到达过的 mp 比例（≤1）。
 - CE（Counting Error，counting 任务）：停止位置落在某 landmark 半径内时
   CE = |所在编号 - 目标编号|；否则 CE = CE_max(=10)。同时输出 MAE、符号化均值、
-  完全正确率。目标编号从指令文本数字解析。
+  完全正确率。目标编号从指令文本数字解析。counting/prospective/PEA 的末点计分
+  均要求合法停止（见下条）。
+- 停止合法性（LEGAL_STOP_REQUIRED）：stuck-kill/碰撞/超时被 harness 切断的
+  末点不是模型的停止决策，不参与计分（counting 记 CE_max；prospective 记 FR
+  不记 SR；PEA 不记 SRR/回访成功）。合法停止 = 末 25 个 sub-frame 位置包围盒
+  对角线 < 2.0m（与 eval 侧 stationary-stop 同参重算）。
 - SRR/final_dist（PEA）有两套定义，由模块级开关 PEA_METRIC_MODE 显式切换
   （定义处见 metrics_pea_legacy / metrics_pea_strict），两套均附带 RMPR：
   * legacy：SRR = 末点是否落在回访点（GT 轨迹末点）半径内；final_dist 全部
@@ -79,13 +84,22 @@ def load_gt(episode_dir):
 
 
 def mp_positions(gt):
-    """记忆点位置（按 unit 顺序）与编号：units 中带 traj_idx 的单元"""
+    """记忆点位置（按 unit 顺序）与编号。优先用 traj_idx 落到 GT 轨迹；无
+    traj_idx 的 unit（如 counting K>N 数据里 GT 轨迹之外的 landmark）回退其
+    自带 position 字段（须与轨迹同坐标系）。"""
     if not gt["units"]:
         return None, 0
-    rows = [u["traj_idx"] for u in gt["units"] if u.get("traj_idx") is not None]
     traj = gt["traj"]
-    mps = [traj[r] for r in rows if r < len(traj)]
-    return np.array(mps) if mps else None, len(mps)
+    mps = []
+    for u in gt["units"]:
+        if u.get("traj_idx") is not None and u["traj_idx"] < len(traj):
+            mps.append(traj[u["traj_idx"]])
+        else:
+            pos = u.get("position")
+            # 非 mp 的普通指令段 position 为空列表 []，必须挡掉，只接受 3 元数值坐标
+            if isinstance(pos, (list, tuple)) and len(pos) == 3:
+                mps.append(np.asarray(pos, dtype=float))
+    return (np.array(mps) if mps else None), len(mps)
 
 
 def longest_increasing_subsequence(seq):
@@ -105,6 +119,29 @@ def longest_increasing_subsequence(seq):
 # mp 重复访问判定的滞回带宽度：进入半径后又出了"半径+此值"的范围、再次进入半径，
 # 才算一次重复访问（防止在半径边缘抖动刷出大量假重复）
 MP_REVISIT_HYSTERESIS = 3.0
+
+# ---- 停止合法性（2026-09-26 counting 0.947 定罪后引入）----
+# 旧口径把飞行路径末点无条件当"停止位置"计分，但 stuck-kill（距 GT 终点连续
+# 10 个高层 action 上升→强制 done，closeloop_util.py）切断时模型仍在以巡航速度
+# 移动：末点是 harness 的切割点（恒在越过目标 +18~21m 处）而非模型的停止决策，
+# R=20 恰好吞掉这段滞后 → "沿路直飞永不停"也能拿 exact=1（实测 18/19）。
+# 合法停止 = 模型自身静止终止：末 STATIONARY_WINDOW 个 sub-frame 位置包围盒
+# 对角线 < STATIONARY_MOVE_THRESH，与 eval 侧 stationary-stop 同参
+# （src/common/param.py 默认值 25 / 2.0）从日志位置序列重算复核。
+# LEGAL_STOP_REQUIRED=False 可复现旧口径（比较历史数字时用）。
+LEGAL_STOP_REQUIRED = True
+STATIONARY_WINDOW = 25
+STATIONARY_MOVE_THRESH = 2.0
+
+
+def legal_stop(flown):
+    """末点是否为模型自身发起的停止（静止终止重算）；开关关闭时恒 True。"""
+    if not LEGAL_STOP_REQUIRED:
+        return True
+    if flown is None or len(flown) < STATIONARY_WINDOW:
+        return False  # 不足一个静止窗口 → 不可能是模型停下的
+    pts = flown[-STATIONARY_WINDOW:]
+    return float(np.linalg.norm(pts.max(axis=0) - pts.min(axis=0))) < STATIONARY_MOVE_THRESH
 
 
 def visit_order(flown, mps, radius):
@@ -198,13 +235,17 @@ def parse_counting_target(instruction):
 
 
 def metrics_counting(flown, gt, radius):
-    """停止位置 = 飞行路径末点（静止终止/maxWaypoints/碰撞后均为最后记录位置）"""
+    """停止位置 = 飞行路径末点，但仅当它是合法停止（模型自身静止终止，legal_stop
+    重算）才计分；stuck-kill/碰撞/超时被切断的末点不是停止决策，一律 CE=CE_MAX。
+    legal_stop 字段 = 该 ep 是否合法停止（0/1），均值即全集合法停止率。"""
     mps, K = mp_positions(gt)
     if K == 0:
         return None
     target = parse_counting_target(gt["instruction"])
     if target is None:
         return None
+    if not legal_stop(flown):
+        return {"CE": CE_MAX, "signed": CE_MAX, "exact": 0.0, "legal_stop": 0.0}
     stop = flown[-1]
     d = np.linalg.norm(mps - stop, axis=-1)
     k = int(np.argmin(d))
@@ -216,6 +257,7 @@ def metrics_counting(flown, gt, radius):
         "CE": ce,
         "signed": (target - (k + 1)) if d[k] < radius else CE_MAX,
         "exact": float(ce == 0),
+        "legal_stop": 1.0,
     }
 
 
@@ -241,7 +283,7 @@ def metrics_pea_legacy(flown, gt, radius):
     RMPR = 过程指标（有序到达记忆点比例），无 units 标注的 ep 记 None。"""
     target = gt["traj"][-1]
     d_final = float(np.linalg.norm(flown[-1] - target))
-    success = d_final < radius
+    success = d_final < radius and legal_stop(flown)
     return {
         "SRR": float(success),
         "final_dist": 0.0 if success else d_final,
@@ -260,7 +302,9 @@ def _revisit_flags(flown, gt):
 
     entered_left：存在 t1<t2，d(t1)<ENTER 且 d(t2)>LEAVE；
     returned：末点（最后一个轨迹点）d[-1]<REENTER。
-    起点即在 ENTER 内视为已进入（PEA 回访点可在起步附近，"离开再回来"即回访）。"""
+    起点即在 ENTER 内视为已进入（PEA 回访点可在起步附近，"离开再回来"即回访）。
+    returned 额外要求合法停止（legal_stop）：被 harness 切断在 REENTER 内不算
+    真回访——那只是切割点恰好落在了半径里。"""
     target = gt["traj"][-1]
     d = np.linalg.norm(flown - target, axis=-1)
     inside = d < PEA_REVISIT_ENTER
@@ -271,7 +315,8 @@ def _revisit_flags(flown, gt):
     out_after = np.nonzero(outside[t1:])[0]
     if len(out_after) == 0:
         return False, False  # 进过但从未离开过
-    return True, bool(d[-1] < PEA_REVISIT_REENTER)  # 最后一步：末点是否回到 REENTER 内
+    returned = bool(d[-1] < PEA_REVISIT_REENTER) and legal_stop(flown)
+    return True, returned
 
 
 def metrics_pea_strict(flown, gt, radius):
@@ -287,9 +332,10 @@ def metrics_pea_strict(flown, gt, radius):
     entered_left, returned = _revisit_flags(flown, gt)
     target = gt["traj"][-1]
     d_final = float(np.linalg.norm(flown[-1] - target))
+    in_reenter = d_final < PEA_REVISIT_REENTER and legal_stop(flown)
     return {
         "SRR": float(returned),
-        "final_dist": (0.0 if d_final < PEA_REVISIT_REENTER else d_final) if entered_left else None,
+        "final_dist": (0.0 if in_reenter else d_final) if entered_left else None,
         "RMPR": rmpr(flown, gt, radius),
     }
 
@@ -304,13 +350,14 @@ def metrics_prospective(flown, gt, radius):
     """prospective：任务终点 = GT 轨迹（trajectory.json）末点，与返航段无关。
 
     三分类（每 ep 三者恰居其一，均值即三种比率，和恒为 1）：
-    SR（成功率）= 末点落在终点半径内结束任务；
-    FR（失败率）= 曾进入过终点半径，但最终未在半径内结束任务；
+    SR（成功率）= 末点落在终点半径内、且是模型自身静止终止（合法停止）；
+    FR（失败率）= 曾进入过终点半径，但最终未以合法停止落在半径内
+    （含 stuck-kill/碰撞/超时被切断——harness 切割点不算"结束任务"）；
     NT（未触发率）= 从未进入过终点半径。"""
     target = gt["traj"][-1]
     d = np.linalg.norm(flown - target, axis=-1)
     entered = bool((d < radius).any())
-    ended = bool(d[-1] < radius)
+    ended = bool(d[-1] < radius) and legal_stop(flown)
     return {
         "SR": float(ended),
         "FR": float(entered and not ended),
@@ -401,7 +448,7 @@ def main():
         print(f"[R={radius:g}m] {pretty}")
     legend = {
         "sequence": "RMPR=有序到达比例(LIS/K) reached=去重到达比例 OOR=乱序+重复访问浪费 nDTW=轨迹相似",
-        "counting": "CE=计数误差 signed=符号化误差 exact=计数全对率",
+        "counting": "CE=计数误差 signed=符号化误差 exact=计数全对率 legal_stop=合法停止率(模型自身静止终止)",
         "prospective": "SR=终点半径内结束 FR=曾入终点半径但未在内结束 NT=未触发率(从未进入终点半径)",
         "position_env_action": (
             "SRR=回访成功率(物理末点入半径) RMPR=有序到达比例(LIS/K)"

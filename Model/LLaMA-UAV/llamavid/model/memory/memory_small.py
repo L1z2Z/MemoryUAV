@@ -37,8 +37,10 @@ class MemorySmall(nn.Module):
         self.batch_size = batch_size
         self.memory_size = memory_size
 
+        # dropout=0：retrieved 上的训练期噪声会直接进 fused（gate 的梯度 ∝ retrieved
+        # 的值），gate 本就只有主损失一条梯度通路，不再额外加噪
         self.memory_attn = nn.MultiheadAttention(
-            embed_dim=embed_dim, num_heads=8, dropout=0.1, batch_first=True
+            embed_dim=embed_dim, num_heads=8, dropout=0.0, batch_first=True
         )
 
         # gate 暖初始化：零初始化会让 β/γ 梯度∝gate、gate 梯度∝检索有用性，
@@ -138,6 +140,7 @@ class MemorySmall(nn.Module):
         memory: torch.Tensor,
         w: Optional[torch.Tensor] = None,
         is_mp: Optional[torch.Tensor] = None,
+        store_mask: Optional[torch.Tensor] = None,
     ) -> None:
         if self.memory_type == "waypoint_feat":
             assert memory.dim() == 2, "waypoint_feat should be of shape [B, D]"
@@ -167,7 +170,16 @@ class MemorySmall(nn.Module):
             # 不做硬性相似度过滤——检索端的 γ·log(w) 偏置就是可学习的软筛选，
             # 硬删帧反而可能丢掉检索本可利用的内容。
             scores = w.detach().clone() if w is not None else memory.new_ones(self.batch_size)
+            # store_mask [B] bool：False 的行不入库（episode_tail_steps 合成尾巴帧是
+            # 同一特征原样重复 25 份，入库会垄断检索/重复写 GT bank）
+            keep = (
+                store_mask.to(device=memory.device, dtype=torch.bool)
+                if store_mask is not None
+                else memory.new_ones(self.batch_size, dtype=torch.bool)
+            )
             for i in range(self.batch_size):
+                if not bool(keep[i]):
+                    continue
                 if self.bank[i] is None:
                     self.bank[i] = memory[i : i + 1]
                     self.bank_scores[i] = scores[i : i + 1]
@@ -230,6 +242,7 @@ class MemorySmall(nn.Module):
             w = working_memory.new_ones(working_memory.shape[0])
         q = working_memory.unsqueeze(1)
         fused_list = []
+        retrieved_list = []
         use_gt = (
             self.mode == "key_frame"
             and getattr(self, "gt_bank_ratio", 0.0) > 0
@@ -247,6 +260,7 @@ class MemorySmall(nn.Module):
                 bank_override = bank_i
             if bank_i is None:
                 fused_list.append(q[i : i + 1])
+                retrieved_list.append(q[i : i + 1].new_zeros(q[i : i + 1].shape))
             else:
                 q_i = q[i : i + 1]  # [1, 1, D]
                 kv = bank_i.reshape(
@@ -262,9 +276,14 @@ class MemorySmall(nn.Module):
                             frame_bias.repeat_interleave(n_tokens).unsqueeze(0).to(q_i.dtype)
                         )
                 retrieved_i, _ = self.memory_attn(q_i, kv, kv, attn_mask=attn_mask)
+                retrieved_list.append(retrieved_i)
                 fused_list.append(q_i + self.gate * w[i] * retrieved_i)
         fused_memory = torch.cat(fused_list, dim=0)  # [B, 1, D]
-        return fused_memory.squeeze(1)  # [B, D]
+        retrieved = torch.cat(retrieved_list, dim=0).squeeze(1)  # [B, D]
+        # 返回检索向量：progress/done 读出头直接消费它（绕过 gate·w 乘性抑制——
+        # gate 关闭时 fused_wp ≈ q，头在旧接线下永远看不到记忆，实测头只能学到
+        # 类先验（done_loss 恒 0.33、progress_loss 恒 0.25 平凡解））
+        return fused_memory.squeeze(1), retrieved
 
     # ---------------- key_frame：辅助损失 ----------------
 
@@ -286,9 +305,11 @@ class MemorySmall(nn.Module):
         for b in range(frame_mean.shape[0]):
             if unit_ids[b] is None or unit_embs[b] is None or len(unit_embs[b]) < 2:
                 continue
-            mem_p = self.W_mem(frame_mean[b : b + 1])  # [1, a]
-            unit_p = self.W_unit(torch.stack(unit_embs[b]))  # [n_u, a]
-            logits = (mem_p @ unit_p.t()) / tau  # [1, n_u]
+            # 与 compute_gate/_frame_bias 同一 cosine 空间（此处此前用原始点积/τ，
+            # 4096 维 hidden 投影点积可达上千 → CE 爆到 4 位数，InfoNCE 信号被毁）
+            mem_p = F.normalize(self.W_mem(frame_mean[b : b + 1]), dim=-1)  # [1, a]
+            unit_p = F.normalize(self.W_unit(torch.stack(unit_embs[b])), dim=-1)  # [n_u, a]
+            logits = (mem_p @ unit_p.t()) / tau  # [1, n_u] ∈ [-1/τ, 1/τ]
             losses.append(
                 F.cross_entropy(
                     logits,

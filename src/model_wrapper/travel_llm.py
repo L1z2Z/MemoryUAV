@@ -19,8 +19,26 @@ class TravelModelWrapper(BaseModelWrapper):
         # 但属意外行为且白白维护 bank。读原始 config.json 而非内存 config——
         # 模型 __init__ 会把默认值写回 config，无法区分"默认"与"显式训练过"。
         try:
-            with open(os.path.join(model_args.model_name_or_path, "config.json")) as f:
-                self._ckpt_has_memory = "memory_type" in json.load(f)
+            # ⚠ 字段名（2026-10-08 prog2 eval 首次暴露）：eval 侧 ModelArguments
+            # （param.py）只有 model_path，没有 model_name_or_path——原来只读后者，
+            # AttributeError 被下面的 except 静默吞掉 → _ckpt_has_memory 恒 False →
+            # slot_ids 从未传入 → 此前所有 memB2 eval 实际都跑的无记忆分支
+            # （progress_head 8192 输入撞 4096 才以 shape 错现形）。
+            _ckpt_dir = getattr(model_args, "model_path", None) or getattr(
+                model_args, "model_name_or_path", None
+            )
+            with open(os.path.join(_ckpt_dir, "config.json")) as f:
+                _cfg = json.load(f)
+            # memory_mode="none" 是无记忆训练的显式落盘值（merge_b2_lora 则直接剥字段），
+            # 两种情况都不能进记忆分支。只看 memory_type 存在性会被"__init__ 无条件写回
+            # 默认值"的 B2 直存 checkpoint 误判（数值恒等但白维护 bank）。
+            self._ckpt_has_memory = "memory_type" in _cfg and _cfg.get("memory_mode") != "none"
+            if self._ckpt_has_memory:
+                print(
+                    f"[eval] memory branch ENABLED: memory_type={_cfg['memory_type']}, "
+                    f"memory_mode={_cfg['memory_mode']} (slot_ids/slot_starts 将传入 forward)",
+                    flush=True,
+                )
         except Exception:
             self._ckpt_has_memory = False
 

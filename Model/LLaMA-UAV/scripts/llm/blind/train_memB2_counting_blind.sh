@@ -1,11 +1,24 @@
 #!/bin/bash
-# memB2_counting_blind：在 seq+pea 预训练的 memB2_blind（hist+记忆模块，v4 配方 blind
-# 产物）上继续训练 counting 任务。记忆配方与 memB2_blind 完全一致，history_window 50
-# 保持，--blind_position True 保持。unit 缓存复用 train_memB2_blind.sh 前置 2 生成的
-# unit_embed_cache_blind_alltasks.pt（含 counting/prospective units 的超集）。
-# 数据规模小（175 ep / 11595 帧 ≈ 90 步/epoch@8卡），num_train_epochs 16 使总步数
-# (~1.5k) 与家族其他运行同量级。
+# memB2_counting_prog3（v3）：与 prospective prog3 同配方——(1) waypoint 头直连
+# 检索（零初始化投影，warm-start 保留）；(2) goal-vector 辅助损失（goal_head 吃
+# retrieved-only，回归当前帧→episode 终点位移，稠密免标注、原理上只能靠 bank 解；
+# counting 的终点=数完最后一个地标的轨迹末点，同样成立）；(3) done/progress 头
+# 保留作诊断。计数专用读出头（消费 bank 的 count 头）仍是后续实验——若 v3 记忆
+# 通路打开后 counting 精度仍不涨再上。
+# 基座仍是 v5（无需从头训）：LLM 冻结未变。
+# ⚠ 前置 2（2026-10-08）：unit 缓存需含新 BrushifyUrban/counting units——后台
+# watcher（/tmp/wait_gpu_encode_units.sh）会在 8 卡训练结束释放显存后自动重算
+# unit_embed_cache_B2w50_blind_alltasks.pt；启动本脚本前确认 /tmp/unit_watcher.log
+# 出现"已原子替换"。若跳过缓存直接训练也可跑（未命中键在线计算回填），只是首遍
+# 遇新 unit 的步骤变慢 + 显存碎片风险。
+# 数据（2026-10-08 整体重做）：旧 ModularPark/counting（固定出生点退化）已删除，
+# 新数据 BrushifyUrban/counting 600 ep（598 有指令且 valid，573 过 merged+units
+# 门槛入划分）。516 train ep / 34544 帧 + 12900 尾巴行 ≈ 494 步/epoch@6卡(96行/步)，
+# num_train_epochs 4 → ~1.9k 步（截尾后实际略少；与家族其他运行同量级。此前 16
+# epoch 是对 175 ep 小数据的补偿，新数据量大 3.3×，4 epoch 即等预算更多样）。
+# save_steps 400：防最终保存遇磁盘满丢模型。
 # ⚠ 前置：train_memB2_blind.sh 已完成（输出目录根为完整模型，from_pretrained 直读）。
+# gate 热重置 0.05 照旧；盯 w&b 的 gate / done_loss / progress_loss 曲线。
 
 export OMP_NUM_THREADS=8
 export MKL_NUM_THREADS=8
@@ -19,9 +32,9 @@ deepspeed \
     $model_dir/llamavid/train/train_uav/train_uav_notice.py \
     --data_path $root_dir/data_memory/memory_dataset/counting/trainset.json \
     --dataset_path /data6/shared/TravelUAV_memory/ \
-    --output_dir /data2/shared/xrf/TravelUAV/workdirs/memB2_counting_blind--TravelUAV_memory \
+    --output_dir /data2/shared/xrf/TravelUAV/workdirs/memB2_counting_prog3--on_v5--TravelUAV_memory \
     --deepspeed $model_dir/scripts/zero2_offload.json \
-    --model_name_or_path /data2/shared/xrf/TravelUAV/workdirs/memory_key_frame--on_B2_blind_v4--TravelUAV_memory \
+    --model_name_or_path /data2/shared/xrf/TravelUAV/workdirs/memory_key_frame--on_B2w50_blind_v5--TravelUAV_memory \
     --version imgsp_uav \
     --freeze_backbone True \
     --is_multimodal True \
@@ -37,11 +50,16 @@ deepspeed \
     --history_window 50 \
     --blind_position True \
     --mp_loss_boost 10.0 \
+    --use_progress_head True \
+    --progress_loss_weight 0.5 \
+    --done_loss_weight 1.0 \
+    --use_goal_head True \
+    --goal_loss_weight 0.5 \
     --memory_gate_init 0.05 \
     --gt_bank_ratio_floor 0.0 \
     --gate_loss_weight 0.5 \
     --align_loss_weight 0.5 \
-    --unit_embed_cache_path /data2/shared/xrf/TravelUAV/workdirs/unit_embed_cache_blind_alltasks.pt \
+    --unit_embed_cache_path /data2/shared/xrf/TravelUAV/workdirs/unit_embed_cache_B2w50_blind_alltasks.pt \
     --group_by_episode True \
     --mm_vision_select_layer -2 \
     --mm_use_im_start_end False \
@@ -52,16 +70,16 @@ deepspeed \
     --pretrain_qformer $model_dir/model_zoo/LAVIS/instruct_blip_vicuna7b_trimmed.pth \
     --compress_type "mean" \
     --bf16 True \
-    --num_train_epochs 16 \
+    --num_train_epochs 4 \
     --per_device_train_batch_size 4 \
     --per_device_eval_batch_size 1 \
     --gradient_accumulation_steps 4 \
     --evaluation_strategy "no" \
     --save_strategy "steps" \
-    --save_steps 800 \
+    --save_steps 400 \
     --save_total_limit 2 \
     --learning_rate 5e-5 \
-    --lr_multi "memory_module:2.0\\memory_module.gate:20.0\\memory_module.align_scale:20.0\\memory_module.align_gate_scale:20.0\\memory_module.w_scale:20.0" \
+    --lr_multi "memory_module:2.0\\memory_module.gate:10.0\\memory_module.align_scale:10.0\\memory_module.align_gate_scale:10.0\\memory_module.w_scale:10.0" \
     --weight_decay 0. \
     --warmup_ratio 0.03 \
     --lr_scheduler_type "cosine" \

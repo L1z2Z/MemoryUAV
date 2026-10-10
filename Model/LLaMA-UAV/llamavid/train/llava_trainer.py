@@ -862,8 +862,10 @@ class LLaVATrainer(Trainer):
                 tr_loss -= tr_loss
 
             for named_loss, tr_loss_scalar in loss_dict_scalar.items():
-                if named_loss == "gate":
-                    logs[named_loss] = round(tr_loss_scalar, 6)  # gate 是瞬时仪表值，不做步数平均
+                if named_loss in ("gate", "head_alive", "mem_mag", "w_mean", "wp_proj_mag"):
+                    # 瞬时仪表值（gate 参数值 / ReLU 存活率 / 记忆注入幅度 / 软门控均值），
+                    # 不做步数平均——平均会把"存活率掉 0"这类突变抹平
+                    logs[named_loss] = round(tr_loss_scalar, 6)
                 else:
                     logs[named_loss] = round(
                         tr_loss_scalar / (self.state.global_step - self._globalstep_last_logged), 4

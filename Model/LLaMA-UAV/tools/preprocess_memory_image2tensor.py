@@ -131,19 +131,11 @@ def worker(traj_dir):
 
 
 if __name__ == "__main__":
-    # 本次补全：counting（ModularPark）+ prospective（全部 5 场景）。
-    # SKIP_EXISTING=True 保证已完成任务（sequence/pea）重跑无损。
+    # 2026-10-08：counting 数据整体重做（ModularPark 旧数据已删，BrushifyUrban
+    # 全新生成 600 ep）。本次只跑 BrushifyUrban/counting；其余任务已完备，
+    # SKIP_EXISTING=True 保证重跑无损。
     RUNS = [
-        ("ModularPark", "counting"),
-    ] + [
-        (scene, "prospective")
-        for scene in [
-            "BrushifyUrban",
-            "LondonStreet",
-            "ModernCityDowntown",
-            "ModularPark",
-            "NordicHarbour",
-        ]
+        ("BrushifyUrban", "counting"),
     ]
     for SCENE, TASK in RUNS:
         task_dir = os.path.join(DATASET_ROOT, SCENE, TASK)

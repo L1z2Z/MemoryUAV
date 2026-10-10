@@ -67,6 +67,22 @@ def load_model(args):
         )
         model.load_state_dict(mm_projector_weights, strict=False)
 
+    # v3 wp_mem_proj 零初始化兜底（与 train_uav_notice.py 同因）：from_pretrained 的
+    # _fast_init 会给 checkpoint 缺失的子模块塞 normal(0,0.02) 随机投影。记忆分支
+    # 现已真正参与 eval（slot_ids 修复后），老 memory checkpoint（v5 等）若无此键
+    # 会被随机注入污染复现；缺键 → 置零（严格恒等），含键（prog3+）→ 训练值原样。
+    if hasattr(model, "wp_mem_proj"):
+        _idx = os.path.join(model_path, "pytorch_model.bin.index.json")
+        _has_wp_key = os.path.exists(_idx) and any(
+            "wp_mem_proj" in k for k in json.load(open(_idx))["weight_map"]
+        )
+        if not _has_wp_key:
+            torch.nn.init.zeros_(model.wp_mem_proj.weight)
+            print(
+                "[eval] wp_mem_proj: checkpoint 缺键，已重置零初始化（恒等恢复）",
+                flush=True,
+            )
+
     model = model.to("cuda" if torch.cuda.is_available() else "cpu")
     return tokenizer, model, image_processor
 

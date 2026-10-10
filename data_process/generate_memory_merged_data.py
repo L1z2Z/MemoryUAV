@@ -238,13 +238,10 @@ def main():
 
 if __name__ == "__main__":
     for SCENE in [
-        "ModularPark",
         "BrushifyUrban",
-        "LondonStreet",
-        "ModernCityDowntown",
-        "NordicHarbour",
     ]:
-        # 本次补全：counting（旧 69 条之外的 131 条）+ prospective（全新 492 条）。
-        # sequence/pea 已完备，不重跑（SKIP_EXISTING=False 会整表重写，无谓 churn）。
-        for TASK in ["counting", "prospective"]:
+        # 2026-10-08：counting 数据整体重做——旧 ModularPark/counting（固定出生点退化，
+        # 已删除）→ BrushifyUrban 全新生成 600 ep（598 有指令且 valid）。本次只跑
+        # BrushifyUrban/counting；其余任务已完备。
+        for TASK in ["counting"]:
             main()
