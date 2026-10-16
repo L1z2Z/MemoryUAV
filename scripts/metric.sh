@@ -5,7 +5,7 @@
 # PATH_TYPE_LIST="full easy hard" # full easy hard
 
 ROOT_DIR='/home/hhl/TravelUAV/TravelUAV'
-ANALYSIS_LIST="/data2/shared/xrf/TravelUAV/eval_results/original/every_frame_waypoint_feat_avoid"
+ANALYSIS_LIST="/data2/shared/xrf/TravelUAV/eval_results/original/kf_hidden_states_L1 /data2/shared/xrf/TravelUAV/eval_results/original/kf_hidden_states_avoid"
 PATH_TYPE_LIST="full easy hard"
 
 # CUDA_VISIBLE_DEVICES=0 python3 ./AirVLN/utils/metric.py \

@@ -6,11 +6,18 @@ TravelUAV_memory 记忆基准的过程性评测指标（独立于旧 metric.sh �
   访问事件含重复访问：进入半径后又出了"半径+MP_REVISIT_HYSTERESIS(3m)"
   的范围、再次进入半径即多记一次（滞回带防边缘抖动刷假重复）。LIS 为严格
   递增，同一 mp 最多贡献 1，重复访问可"补救"时序（如 1→0→1 中 0→1 有效）。
-- OOR = (访问事件总数 - LIS) / K：乱序 + 重复访问浪费的诊断量（可 >1）。
-- reached = 去重后到达过的 mp 比例（≤1）。
+- OOR = (去重后到达的 mp 数 - LIS) / K = reached - RMPR：乱序抵达且后续从未
+  按正确顺序抵达（被补救）的 mp 比例。GT 中同一 mp 被多次访问会有多个 id，
+  抵达该位置时各 id 同时触发；沿 GT 飞行也常顺路先经过靠后 mp——这些事件
+  只要后续在正确顺序位置再次抵达即被补救，不计 OOR（完全按 GT 飞行 OOR≡0）。
+- reached = 去重后到达过的 mp 比例（≤1）；恒有 OOR + RMPR = reached。
 - CE（Counting Error，counting 任务）：停止位置落在某 landmark 半径内时
   CE = |所在编号 - 目标编号|；否则 CE = CE_max(=10)。同时输出 MAE、符号化均值、
-  完全正确率。目标编号从指令文本数字解析。counting/prospective/PEA 的末点计分
+  完全正确率、仅失败 ep 的 CE_fail / signed_fail（成功 ep 的 CE 恒 0 会把 MAE
+  拉向 0——CE_mean = exact率×0 + (1−exact率)×失败CE均值，频率与严重度混在
+  一起；CE_fail 分离"失败时的严重程度"，失败 ep = exact=0，含非法停止的
+  CE_MAX；signed_fail 同口径——正=停在目标前(少数了)、负=停过目标(多数了)）。
+  目标编号从指令文本数字解析。counting/prospective/PEA 的末点计分
   均要求合法停止（见下条）。
 - 停止合法性（LEGAL_STOP_REQUIRED）：stuck-kill/碰撞/超时被 harness 切断的
   末点不是模型的停止决策，不参与计分（counting 记 CE_max；prospective 记 FR
@@ -220,10 +227,14 @@ def metrics_sequence(flown, gt, radius):
         return None
     order = visit_order(flown, mps, radius)  # 含重复访问事件
     lis = longest_increasing_subsequence(order)
+    reached_k = len(set(order))  # 去重：实际到达过的 mp 数
     return {
         "RMPR": lis / K,  # 严格递增 LIS：同一 mp 最多贡献 1，重复访问可"补救"时序
-        "reached": len(set(order)) / K,  # 去重：到达过的 mp 比例（≤1）
-        "OOR": (len(order) - lis) / K,  # 乱序 + 重复访问的浪费（可 >1）
+        "reached": reached_k / K,  # 去重：到达过的 mp 比例（≤1）
+        # OOR 对事件序列去重后计：重复访问事件只用于 LIS 补救，不再重复扣 OOR。
+        # 只数"乱序抵达且后续从未按正确顺序抵达"的 mp——多 id 同位 mp / 顺路
+        # 先过靠后 mp 会在正确顺序位置再次触发而被补救 → 按 GT 飞行时 OOR≡0
+        "OOR": (reached_k - lis) / K,  # = reached - RMPR ≥ 0
         "nDTW": ndtw(flown, gt["traj"]),
     }
 
@@ -245,17 +256,29 @@ def metrics_counting(flown, gt, radius):
     if target is None:
         return None
     if not legal_stop(flown):
-        return {"CE": CE_MAX, "signed": CE_MAX, "exact": 0.0, "legal_stop": 0.0}
+        # *_fail 无条件进失败池（exact=0）；成功 ep 的 *_fail 记 None 不进均值
+        return {
+            "CE": CE_MAX,
+            "CE_fail": CE_MAX,
+            "signed": CE_MAX,
+            "signed_fail": CE_MAX,
+            "exact": 0.0,
+            "legal_stop": 0.0,
+        }
     stop = flown[-1]
     d = np.linalg.norm(mps - stop, axis=-1)
     k = int(np.argmin(d))
     if d[k] < radius:
         ce = abs(k + 1 - target)
+        signed = target - (k + 1)
     else:
         ce = CE_MAX
+        signed = CE_MAX
     return {
         "CE": ce,
-        "signed": (target - (k + 1)) if d[k] < radius else CE_MAX,
+        "CE_fail": ce if ce != 0 else None,
+        "signed": signed,
+        "signed_fail": signed if ce != 0 else None,
         "exact": float(ce == 0),
         "legal_stop": 1.0,
     }
@@ -447,8 +470,8 @@ def main():
         )
         print(f"[R={radius:g}m] {pretty}")
     legend = {
-        "sequence": "RMPR=有序到达比例(LIS/K) reached=去重到达比例 OOR=乱序+重复访问浪费 nDTW=轨迹相似",
-        "counting": "CE=计数误差 signed=符号化误差 exact=计数全对率 legal_stop=合法停止率(模型自身静止终止)",
+        "sequence": "RMPR=有序到达比例(LIS/K) reached=去重到达比例 OOR=乱序且未被补救mp比例(=reached-RMPR) nDTW=轨迹相似",
+        "counting": "CE=计数误差 signed=符号化误差 exact=计数全对率 legal_stop=合法停止率(模型自身静止终止) CE_fail=仅失败ep(exact=0)的CE signed_fail=仅失败ep的符号化误差(正=停在目标前)",
         "prospective": "SR=终点半径内结束 FR=曾入终点半径但未在内结束 NT=未触发率(从未进入终点半径)",
         "position_env_action": (
             "SRR=回访成功率(物理末点入半径) RMPR=有序到达比例(LIS/K)"

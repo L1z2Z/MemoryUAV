@@ -91,6 +91,24 @@ class LlavaLlamaAttForCausalLM(LlamaUAVForCausalLM, LLaMAVIDMetaForCausalLM):
         )
         self.waypoints_output = nn.Linear(64, 4)
 
+        # prog4（2026-10-11）：waypoint 头 v2 —— 防死头结构。诊断（/tmp/probe*.py
+        # 实测）：B2_blind 训练中段把 waypoints_fc 首层 ReLU 打死（head_alive
+        # 0.167→0.002，wp_loss 1.39→3.9 平台 ≈ 常数解），v5 及全部 freeze-trunk
+        # 记忆模型（prog2/prog3）原样继承死头 → scale 恒 ≈0.1 常数 → eval 悬停
+        # 出生点（stationary-stop 26 sub-frame 终止）。v2 = head_norm(LN) 前置 +
+        # ReLU→GELU：LN 把头输入拉回零均值单位方差（防输入分布漂移打死首层），
+        # GELU 无硬零区（梯度不死）。键名不变（原地换 waypoints_fc[1]，GELU 无参
+        # 数），老 checkpoint 加载逐位兼容：无 head_norm 键 → 警告后 γ=1/β=0，
+        # 且 v2=False 时不应用 head_norm（即使 γ=1/β=0 也会做标准化，绝不能误开）。
+        waypoint_head_v2 = model_args.get("waypoint_head_v2")
+        if waypoint_head_v2 is None:
+            waypoint_head_v2 = getattr(config, "waypoint_head_v2", False)
+        self.waypoint_head_v2 = waypoint_head_v2
+        config.waypoint_head_v2 = waypoint_head_v2  # 落盘供 eval/续训识别（老 ckpt 无此键→False）
+        self.head_norm = nn.LayerNorm(config.hidden_size)
+        if self.waypoint_head_v2:
+            self.waypoints_fc[1] = nn.GELU()
+
         # progress/done 读出头。输入：记忆分支 = concat[fused_wp, retrieved]（检索
         # 向量直连，绕过 gate·w 乘性抑制）；无记忆分支 = waypoints_fc 同源特征。
         # 输出 [progress_logit, done_logit]。
@@ -144,6 +162,47 @@ class LlavaLlamaAttForCausalLM(LlamaUAVForCausalLM, LLaMAVIDMetaForCausalLM):
                 nn.Linear(256, 4),
             )
 
+        # v5（2026-10-12）：count 头 + stop_gate 执行闭环——counting"停不下来"的根治。
+        # prog4 eval 定罪（57 集全量）：沿路线飞全对但恒 scale≈2.0 匀速飞过头 ~19m
+        # 被 stuck-kill（CE=10/exact=0/legal_stop=0）；读出探针（/tmp/probe_readout.py，
+        # 3 集 × 逐帧）证明 done_prob/goal_scale 是类先验常数（0.276/0.416 平坦、
+        # goal_scale-进度相关性 +0.2 错号）——监督结构使恒 2.0 为最优解：73% 非尾巴
+        # 行 GT scale=2.0 → loss≈0 梯度≈0，"停"只剩尾巴行 27%（prog4 又降权 0.25）。
+        # 停 = 数到第 n 个，盲位置 + 50 帧窗下只能靠记忆，但无稠密监督逼出通路。
+        # count 头：与 progress 头同源 concat[fused_wp, retrieved] 回归已见目标类
+        # 地标数——逐帧稠密监督（0,0,1,1,2,...），对记忆通路的压力远大于 done 的
+        # 稀疏重复合成正例。stop_gate：执行接线 scale_exec = scale_wp×σ(MLP(
+        # [count_pred, n]))，末层零初始化 + bias=4 → 初始 σ(4)≈0.982 恒等起步
+        # （不伤 prog4 已学飞行），尾巴行（GT scale=0）梯度经执行通路端到端拉开。
+        # count 监督由 collator 从 counting_meta.json 的 mp_traj_indices_used 免标注
+        # 构造（仅 counting 数据有；seq/PEA 无字段 → 不传 → 走旧路径）。
+        use_count_head = model_args.get("use_count_head")
+        if use_count_head is None:
+            use_count_head = getattr(config, "use_count_head", False)
+        self.use_count_head = use_count_head
+        config.use_count_head = use_count_head  # 落盘供 eval/续训识别（老 ckpt 无此键→False）
+        if self.use_count_head:
+            # v7：count 头输入 +1 维结构化计数特征 cnt_sum=Σw_t（memory_small.
+            # bank_count_feats——计数是基数函数，检索平均必然摧毁之，逐帧检测
+            # 求和才是正确结构先验）；stop_gate 输入 +cnt_sum（门决策 = 比较计数
+            # 与 n，把两个可用计数估计都给它：count 头校准滞后时门仍可直接读 Σw）。
+            # prog6 定罪：count 头在 concat[fused,retrieved] 上 620 步 count_loss
+            # 恒 2.8 先验解 + 门在 [const_count_pred, n] 上只能输出每-episode 常数、
+            # 与尾巴乘积 L1 对拉卡在 0.21 无信息均衡。
+            self.count_head = nn.Sequential(
+                nn.Linear(config.hidden_size * _prog_in_mult + 1, 256),
+                nn.GELU(),
+                nn.Linear(256, 1),
+            )
+            self.stop_gate_mlp = nn.Sequential(
+                nn.Linear(3, 16),
+                nn.GELU(),
+                nn.Linear(16, 1),
+            )
+        self.count_loss_weight = model_args.get("count_loss_weight", 1.0)
+        # v6：门 BCE 权重（0=旧行为不监督；prog6 起 counting 用 1.0）
+        self.stop_gate_bce_weight = model_args.get("stop_gate_bce_weight", 0.0)
+
         self.history_preprocessor = nn.Sequential(
             nn.Linear(3, 4096 // 2),
             nn.ReLU(),
@@ -159,6 +218,11 @@ class LlavaLlamaAttForCausalLM(LlamaUAVForCausalLM, LLaMAVIDMetaForCausalLM):
         self.align_loss_weight = model_args.get("align_loss_weight", 0.5)
         # mp 决策帧 waypoint loss 加权（1=不加权旧行为；记忆任务用 10）
         self.mp_loss_boost = model_args.get("mp_loss_boost", 1.0)
+        # 合成尾巴帧 waypoint loss 降权（1=旧行为）。counting 数据尾巴帧占 ~27% 行，
+        # GT scale=0 且方向零向量（cosine 对零向量 GT 恒 1、无梯度）——对死头恢复期
+        # 是"躺平到 0"的捷径解，与"飞起来"的主监督直接冲突。0.25 = 保留停止监督
+        # 但不让尾巴主导梯度。
+        self.tail_waypoint_weight = model_args.get("tail_waypoint_weight", 1.0)
         # progress/done 读出头损失权重与总开关（0/False=旧行为，不计算不保存监督）
         self.progress_loss_weight = model_args.get("progress_loss_weight", 0.0)
         self.done_loss_weight = model_args.get("done_loss_weight", 0.0)
@@ -198,6 +262,12 @@ class LlavaLlamaAttForCausalLM(LlamaUAVForCausalLM, LLaMAVIDMetaForCausalLM):
         # 所有 nn.Linear 重置为 normal(0, initializer_range)，构造期置零会被覆盖。
         if hasattr(self, "wp_mem_proj"):
             nn.init.zeros_(self.wp_mem_proj.weight)
+        # stop_gate_mlp 末层同理（零权重 + bias=4 → 输出恒 σ(4)≈0.982 恒等起步；
+        # 零权重下梯度 δ·h 仍非零，先学末层再带动隐藏层）。训练侧 from_pretrained
+        # 的 _fast_init 会覆盖构造期置零，缺键时在 train 脚本里兜底重置（同 wp_mem_proj）。
+        if getattr(self, "use_count_head", False):
+            nn.init.zeros_(self.stop_gate_mlp[-1].weight)
+            nn.init.constant_(self.stop_gate_mlp[-1].bias, 4.0)
 
     def get_special_token_id(self, special_token_dict):
         self.special_token_dict = special_token_dict
@@ -205,7 +275,28 @@ class LlavaLlamaAttForCausalLM(LlamaUAVForCausalLM, LLaMAVIDMetaForCausalLM):
     def get_model(self):
         return self.model
 
+    @torch.no_grad()
+    def reinit_waypoint_head(self):
+        """重置 waypoint 头参数（prog4 死头复活：从死头 checkpoint 续训前调用）。
+        分布与 _init_weights 一致（Linear→normal(0, initializer_range)、
+        LayerNorm→γ=1/β=0），复活头与"从未打死"的头统计等价。"""
+        for mod in (
+            self.waypoints_fc,
+            self.waypoints_output,
+            self.head_norm,
+        ):
+            for m in mod.modules():
+                if isinstance(m, nn.Linear):
+                    nn.init.normal_(m.weight, mean=0.0, std=self.config.initializer_range)
+                    if m.bias is not None:
+                        nn.init.zeros_(m.bias)
+                elif isinstance(m, nn.LayerNorm):
+                    nn.init.ones_(m.weight)
+                    nn.init.zeros_(m.bias)
+
     def forward_waypoint(self, hidden_states):
+        if self.waypoint_head_v2:
+            hidden_states = self.head_norm(hidden_states)
         waypoints_feature = self.waypoints_fc(hidden_states)
 
         predicted_waypoints = self.waypoints_output(waypoints_feature)
@@ -310,6 +401,8 @@ class LlavaLlamaAttForCausalLM(LlamaUAVForCausalLM, LLaMAVIDMetaForCausalLM):
         goal_dirs: Optional[torch.Tensor] = None,  # [B,3] 终点方向真值（目标对齐系；|d|<1m 行无效置零）
         goal_scales: Optional[torch.Tensor] = None,  # [B] 终点距离真值（百米单位；尾巴帧=0）
         goal_dir_masks: Optional[torch.Tensor] = None,  # [B] 方向损失掩码（终点距离>1m 才有方向监督）
+        count_labels: Optional[torch.Tensor] = None,  # [B] 已飞过目标类地标数真值（v5 count 头 L1 监督）
+        count_targets: Optional[torch.Tensor] = None,  # [B] 目标计数 n（v5 stop_gate 输入；eval 由 wrapper 注入）
     ) -> Union[Tuple, CausalLMOutputWithPastUAV]:
         # import pdb; pdb.set_trace()
         output_attentions = (
@@ -592,6 +685,67 @@ class LlavaLlamaAttForCausalLM(LlamaUAVForCausalLM, LLaMAVIDMetaForCausalLM):
                 if _l1 is not None:
                     aux_goal_loss = _l1 if aux_goal_loss is None else aux_goal_loss + _l1
 
+        # v5：count 读出 + stop_gate 执行接线（见 __init__ 注释）。count_targets（n）
+        # 注入才接门：eval/执行输出走 _pred_exec（scale×门）；训练的 waypoint 损失
+        # 用 raw/按行混合（见损失块的 v6 拆分——停止梯度不得经乘积打回头）。
+        # 未注入（非 counting 数据/老 wrapper）→ 不接门，行为与旧模型逐位一致。
+        aux_count_loss = None
+        aux_stopbce_loss = None
+        _stop_gate_mean = None
+        _gate_for_loss = None  # 非 detach 门（尾巴行乘积监督用）
+        _pred_exec = None  # 执行副本（scale×门）
+        if getattr(self, "use_count_head", False) and slot_ids is not None:
+            # v7 结构化计数特征：cnt_sum = Σ_t w_t（自库逐帧地标检测分数求和；
+            # detach——count L1 只校准读出头，不与 scorer 的 is_mp BCE 对拉）
+            _cnt_feat = self.memory_module.bank_count_feats(
+                slot_list, device=fused_wp.device
+            )  # [B, 1] fp32
+            with torch.no_grad():
+                self._last_cnt_sum = _cnt_feat.detach().reshape(-1)  # [B]（诊断/探针）
+            _cd_in = torch.cat(
+                [fused_wp, retrieved_wp, _cnt_feat.to(fused_wp.dtype)], dim=-1
+            )  # [B, 2D+1]：progress 头同源 + 结构化计数
+            _count_pred = self.count_head(_cd_in).float().squeeze(-1)  # [B]
+            with torch.no_grad():
+                self._last_count_pred = _count_pred.detach()  # [B]（诊断/探针用）
+            if self.training and count_labels is not None:
+                aux_count_loss = F.l1_loss(_count_pred, count_labels.to(_count_pred.dtype))
+            if count_targets is not None:
+                _ct = count_targets.to(_count_pred.dtype).view(-1)
+                # 输入须 cast 到模块 dtype（eval/bf16 下 fp32 输入撞 bf16 权重会炸；
+                # count/n 为小整数，bf16 精确可表，无精度损失）
+                _g_in = torch.stack(
+                    [_count_pred, _cnt_feat.view(-1), _ct], dim=-1
+                ).to(self.stop_gate_mlp[-1].weight.dtype)  # [B, 3]
+                _gate_logit = self.stop_gate_mlp(_g_in).float().squeeze(-1)  # [B]
+                _gate = torch.sigmoid(_gate_logit)  # [B]
+                with torch.no_grad():
+                    self._last_stop_gate = _gate.detach()  # [B]（诊断/探针用）
+                _stop_gate_mean = _gate.detach().mean()
+                _gate_for_loss = _gate
+                if self.training and count_labels is not None:
+                    # v6 门直接 BCE：target = 还没数够（count<n）为 1（开=飞）。
+                    # 三个乘积损失给不了的优点：(a) 逐帧稠密（每行都有标签，不只
+                    # 尾巴 27%）；(b) 标签来自 GT count，不依赖 count_pred 质量
+                    # （与 count L1 共训，count 头有判别力后门自动可分）；(c)
+                    # BCE-with-logits 梯度无 σ(4)·σ'(4) 乘积饱和（prog5 定罪：
+                    # 1392 步门 b 仅 4.000→3.984，乘积通路梯度≈0）。
+                    aux_stopbce_loss = F.binary_cross_entropy_with_logits(
+                        _gate_logit,
+                        (count_labels.to(_gate_logit.dtype).view(-1) < _ct).to(
+                            _gate_logit.dtype
+                        ),
+                    )
+                # 执行接线：仅 scale 通道乘门（方向不变），fp32 提升避免 bf16 精度损失
+                _m = torch.ones(
+                    predicted_waypoints.shape[0],
+                    4,
+                    device=predicted_waypoints.device,
+                    dtype=_gate.dtype,
+                )
+                _m[:, 3] = _gate
+                _pred_exec = predicted_waypoints.float() * _m
+
         _t4 = _time.perf_counter()
         acc = getattr(self, "_fwd_phase_acc", None)
         if acc is None:
@@ -683,26 +837,54 @@ class LlavaLlamaAttForCausalLM(LlamaUAVForCausalLM, LLaMAVIDMetaForCausalLM):
         """----------- memory module ---------"""
 
         if waypoints is None and return_waypoints:
-            return predicted_waypoints
+            # v6：eval/执行输出 = 门控副本（无门时即 raw，旧行为）
+            return _pred_exec if _pred_exec is not None else predicted_waypoints
 
         loss = None
 
         assert len(torch.where(labels == WAYPOINT_LABEL_TOKEN)[0]) == waypoints.shape[0]
         if waypoints is not None:
             predicted_waypoints = predicted_waypoints.float()
+            # v6 监督通路拆分（prog5 头塌定罪：tail 1.0 + 门 σ(4) 饱和冻结 →
+            # 27% 行"scale→0"梯度全砸头，16 步 head_alive 0.32→0.17、scale 输出
+            # 塌到精确 0、eval 全悬停）。非尾巴行监督 RAW scale——头的"飞"监督与
+            # prog4 健康区完全一致，停止梯度不经乘积打回头（躺平在数学上不可能：
+            # 没有任何行把 scale_wp 往下推）；尾巴行监督 detach(raw)×gate——
+            # 梯度只进 stop_gate/count_head（"教停"的行对头零暴露）。
+            # v7：tail_waypoint_weight=0.0（prog6 定罪：尾巴乘积 L1 梯度∝raw≈2
+            # 与门 BCE 对拉，count_pred 还是常数时门卡 0.21 无信息均衡）——尾巴行
+            # 整行 ×0，乘积项梯度归零，BCE（逐帧稠密）成为门唯一老师。
+            _scale_for_loss = predicted_waypoints[:, 3]
+            if _gate_for_loss is not None and is_tail is not None:
+                _scale_for_loss = torch.where(
+                    is_tail.to(torch.bool),
+                    predicted_waypoints[:, 3].detach() * _gate_for_loss,
+                    predicted_waypoints[:, 3],
+                )
             if self.use_angle_and_norm_loss:
-                if is_mp is not None and self.mp_loss_boost != 1.0:
-                    # mp 决策帧加权：记忆需求集中在决策点（is_mp 来自数据的 mp 标注）
-                    w = is_mp.to(predicted_waypoints.dtype) * (self.mp_loss_boost - 1.0) + 1.0
-                    scale_row = (predicted_waypoints[:, 3] - waypoints[:, 3]).abs()
+                _boost_on = is_mp is not None and self.mp_loss_boost != 1.0
+                _tail_on = is_tail is not None and self.tail_waypoint_weight != 1.0
+                if _boost_on or _tail_on:
+                    # 行级权重 = mp 决策帧加权（boost：记忆需求集中在决策点）×
+                    # 尾巴帧降权（tail_waypoint_weight<1：尾巴 GT scale=0、方向零向量
+                    # → cosine 恒 1 无梯度，是"躺平到 0"的捷径解）。两者可叠加，
+                    # 任一开启才走加权分支；全 1.0 保持旧路径逐位不变。
+                    _w = torch.ones_like(predicted_waypoints[:, 3])
+                    if _boost_on:
+                        _w = _w + is_mp.to(_w.dtype) * (self.mp_loss_boost - 1.0)
+                    if _tail_on:
+                        _w = _w * (
+                            1.0 - is_tail.to(_w.dtype) * (1.0 - self.tail_waypoint_weight)
+                        )
+                    scale_row = (_scale_for_loss - waypoints[:, 3]).abs()
                     cos_row = 1 - F.cosine_similarity(
                         predicted_waypoints[:, :3], waypoints[:, :3], dim=-1
                     )
-                    waypoint_loss = self.waypoint_loss_scale * (scale_row * w).mean()
-                    angle_loss = self.waypoint_loss_scale * (cos_row * w).mean()
+                    waypoint_loss = self.waypoint_loss_scale * (scale_row * _w).mean()
+                    angle_loss = self.waypoint_loss_scale * (cos_row * _w).mean()
                 else:
                     waypoint_loss = self.waypoint_loss_scale * self.waypoints_loss_func(
-                        predicted_waypoints[:, 3], waypoints[:, 3]
+                        _scale_for_loss, waypoints[:, 3]
                     )
                     angle_loss = self.waypoint_loss_scale * self.angle_loss_func(
                         predicted_waypoints[:, :3], waypoints[:, :3]
@@ -726,6 +908,12 @@ class LlavaLlamaAttForCausalLM(LlamaUAVForCausalLM, LLaMAVIDMetaForCausalLM):
             # v3 goal-vector 损失（稠密、免标注、原理上只能靠记忆解的几何监督）
             if aux_goal_loss is not None:
                 loss = loss + self.goal_loss_weight * aux_goal_loss
+            # v5 count 损失（稠密逐帧：给记忆通路的强任务压力，见 __init__ 注释）
+            if aux_count_loss is not None:
+                loss = loss + self.count_loss_weight * aux_count_loss
+            # v6 门 BCE（稠密直接监督，绕开 σ(4) 乘积饱和，见 forward 注释）
+            if aux_stopbce_loss is not None:
+                loss = loss + self.stop_gate_bce_weight * aux_stopbce_loss
 
             # 损失分量暂存（llava_trainer 读取后随 loss 一起进终端日志/wandb）
             self._last_loss_components = {
@@ -753,6 +941,23 @@ class LlavaLlamaAttForCausalLM(LlamaUAVForCausalLM, LLaMAVIDMetaForCausalLM):
                 "goal_loss": (
                     aux_goal_loss.detach().clone()
                     if aux_goal_loss is not None
+                    else hidden_states.new_zeros(())
+                ),
+                "count_loss": (
+                    aux_count_loss.detach().clone()
+                    if aux_count_loss is not None
+                    else hidden_states.new_zeros(())
+                ),
+                "stopbce_loss": (
+                    aux_stopbce_loss.detach().clone()
+                    if aux_stopbce_loss is not None
+                    else hidden_states.new_zeros(())
+                ),
+                # v5 stop_gate 均值（恒等起步 σ(4)≈0.982；接近第 n 个地标时应被
+                # 尾巴监督拉向 0——门真正开始关断的判据）
+                "stop_gate": (
+                    _stop_gate_mean.detach().clone()
+                    if _stop_gate_mean is not None
                     else hidden_states.new_zeros(())
                 ),
                 # 训练健康仪表（瞬时值）：head_alive=ReLU 存活率；mem_mag=|fused-raw|

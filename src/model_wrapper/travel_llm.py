@@ -83,6 +83,23 @@ class TravelModelWrapper(BaseModelWrapper):
 
         return tokenized_units
 
+    def _get_count_target(self, traj_dir):
+        """episode 目录 → counting 目标计数 n（缓存；v5 stop_gate 的 eval 注入源）。
+        无 counting_meta.json（seq/PEA 等任务）→ None → 不注入 → 模型不接门。"""
+        if not hasattr(self, "_count_target_cache"):
+            self._count_target_cache = {}
+        if traj_dir not in self._count_target_cache:
+            try:
+                with open(os.path.join(traj_dir, "counting_meta.json")) as f:
+                    meta = json.load(f)
+                n = meta.get("n")
+                self._count_target_cache[traj_dir] = (
+                    float(n) if n is not None else None
+                )
+            except (FileNotFoundError, json.JSONDecodeError):
+                self._count_target_cache[traj_dir] = None
+        return self._count_target_cache[traj_dir]
+
     def prepare_inputs(
         self,
         episodes,
@@ -132,6 +149,15 @@ class TravelModelWrapper(BaseModelWrapper):
             inputs_device["slot_starts"] = torch.tensor(
                 [len(ep) == 1 for ep in episodes], dtype=torch.bool
             ).to(self.model.device)
+        # v5：counting 的 stop_gate 目标注入（n 来自 episode 目录 counting_meta.json，
+        # 与训练 collator 同源）。仅 use_count_head 模型 + 数据带 meta 的行注入；
+        # 缺 meta（seq/PEA/老数据）→ 不注入 → 模型不接门，行为与旧模型一致。
+        if getattr(self.model, "use_count_head", False):
+            _ns = [self._get_count_target(ep[0]["trajectory_dir"]) for ep in episodes]
+            if all(n is not None for n in _ns):
+                inputs_device["count_targets"] = torch.tensor(
+                    _ns, dtype=torch.float32
+                ).to(self.model.device)
         inputs_device["images"] = [item.to(self.model.device) for item in batch["images"]]
         inputs_device["historys"] = [
             item.to(device=self.model.device, dtype=self.model.dtype) for item in batch["historys"]
@@ -149,6 +175,26 @@ class TravelModelWrapper(BaseModelWrapper):
 
         if not np.isfinite(waypoints_llm).all():
             print("[nan_check] raw LLM waypoint has NaN/Inf:", waypoints_llm, flush=True)
+
+        # 悬停看门狗：头退化（scale→常数≈0）时 eval 仍能"合法"跑完全部 episode——
+        # direction_norm 正常所以 nan_guard 不触发，靠 stationary-stop 每集 26 帧终止，
+        # 指标上只表现为"很差"而日志零线索（2026-10 counting/prospective 全悬停事故，
+        # 57+34 集实测悬停在出生点）。连续 10 步 |scale|<0.1 基本可断定头死/躺平：
+        # 打印警告并重新武装（恢复健康后若再退化继续报，全程最多 3 次防刷屏）。
+        _scales = np.abs(waypoints_llm[:, 3])
+        if (_scales < 0.1).all():
+            self._hover_streak = getattr(self, "_hover_streak", 0) + 1
+            if self._hover_streak >= 10 and getattr(self, "_hover_warned", 0) < 3:
+                self._hover_warned = getattr(self, "_hover_warned", 0) + 1
+                print(
+                    f"[scale_watchdog] 连续 {self._hover_streak} 步 |scale|<0.1"
+                    f"（本步 scales={np.round(_scales, 4).tolist()}）——waypoint 头疑似"
+                    f"死头/躺平，飞行退化为原地悬停（训练侧参考 prog4 配方："
+                    f"--revive_waypoint_head --waypoint_head_v2）",
+                    flush=True,
+                )
+        else:
+            self._hover_streak = 0
 
         waypoints_llm_new = []
 

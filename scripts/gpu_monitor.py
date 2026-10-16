@@ -51,7 +51,9 @@ from datetime import datetime
 # 1. 需要运行的脚本路径
 #    .sh 使用 bash 启动
 #    .py 使用当前 Python 启动
-SCRIPT_PATH = "/home/hhl/TravelUAV/TravelUAV/scripts/blind/eval_memory_prospective_memB2_blind.sh"
+SCRIPT_PATH = (
+    "/home/hhl/TravelUAV/TravelUAV/Model/LLaMA-UAV/scripts/llm/train_uav_kf_hidden_states_orig.sh"
+)
 
 # 脚本启动参数
 # 例如：
@@ -70,7 +72,7 @@ FREE_MEM_NEEDED_MB = 22000
 
 
 # 4. 需要的 GPU 数量
-NUM_GPUS_NEEDED = 1
+NUM_GPUS_NEEDED = 6
 
 
 # 5. GPU 状态轮询间隔

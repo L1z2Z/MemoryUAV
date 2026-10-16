@@ -40,10 +40,26 @@ def main():
     parser.add_argument("--skip_verify", action="store_true", help="跳过前向等价验证")
     args = parser.parse_args()
 
+    # v2 头（LN 前置 + GELU，prog4 起配方）探测：non_lora_trainables 含 head_norm
+    # 键说明训练用了 --waypoint_head_v2 True → 基座也必须按 v2 构造，否则
+    # head_norm 键未命中（下方 assert 炸）且 GELU/LN 结构与训练不一致。
+    sd = torch.load(os.path.join(args.ckpt, "non_lora_trainables.bin"), map_location="cpu")
+    use_v2 = any("head_norm" in k for k in sd)
+    # ⚠ ctor 不得传 memory_type：prog 模块形状随它变（llava_llama_uav._prog_in_mult
+    #   = 2 if memory_type else 1 → progress_head 8192 vs 4096；wp_mem_proj 仅
+    #   memory_type 下构造）。merge 侧传了会把这些随机模块以 2×D 形状存盘，而
+    #   eval 按 config（已剥 memory 字段）以 1×D 构造 → from_pretrained size
+    #   mismatch 直接崩（2026-10-13 eval-load 探针实测）。B2 的 13 个 head 键
+    #   与 memory_type 无关，去掉后照样 13/13 命中。
+    ctor_kwargs = {}
+    if use_v2:
+        ctor_kwargs["waypoint_head_v2"] = True
+    print(f"  v2 头探测: use_v2={use_v2}（non_lora_trainables "
+          f"{'含' if use_v2 else '不含'} head_norm 键）")
+
     print(f"[1/5] 加载基座 {args.base}")
     model = LlavaLlamaAttForCausalLM.from_pretrained(
-        args.base, torch_dtype=torch.bfloat16, batch_size=1,
-        memory_type="waypoint_feat", memory_mode="none",
+        args.base, torch_dtype=torch.bfloat16, batch_size=1, **ctor_kwargs
     )
     model.eval()
 
@@ -52,7 +68,6 @@ def main():
     peft_model = peft_model.merge_and_unload()
 
     print("[3/5] 灌入 non_lora_trainables（head 权重）")
-    sd = torch.load(os.path.join(args.ckpt, "non_lora_trainables.bin"), map_location="cpu")
     hit, missed = [], []
     model_sd = peft_model.state_dict()
     for k, v in sd.items():
@@ -64,7 +79,7 @@ def main():
         else:
             missed.append(tgt)
     print(f"  命中 {len(hit)} / {len(sd)}；未命中: {missed[:5]}")
-    assert len(missed) == 0 and len(hit) >= 11, "head 权重灌入不完整"
+    assert len(missed) == 0 and len(hit) >= (13 if use_v2 else 11), "head 权重灌入不完整"
 
     if not args.skip_verify:
         print("[4/5] 前向等价验证（adapter 版 vs 合并版）")
@@ -80,8 +95,7 @@ def main():
         peft_model.to("cpu")
         torch.cuda.empty_cache()
         ref = LlavaLlamaAttForCausalLM.from_pretrained(
-            args.base, torch_dtype=torch.bfloat16, batch_size=1,
-            memory_type="waypoint_feat", memory_mode="none",
+            args.base, torch_dtype=torch.bfloat16, batch_size=1, **ctor_kwargs
         )
         ref = PeftModel.from_pretrained(ref, args.ckpt)
         ref.eval().to(dev)

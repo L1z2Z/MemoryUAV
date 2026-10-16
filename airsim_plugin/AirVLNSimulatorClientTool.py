@@ -133,23 +133,59 @@ class AirVLNSimulatorClientTool:
                 print('Ping returned false')
             return False
 
-    def _confirmConnection(self) -> bool:
+    def _confirmConnection(self, max_retries: int = 120, interval: float = 5.0) -> bool:
+        """逐个 client 确认 UE 场景连接。
+
+        2026-10-14 修复（原始 TravelUAV 数据集 eval 排障，Carla 大地图触发）：
+        1. msgpackrpc 的 Session 在 TCP 连接失败（transport 内部重连 5 次）后
+           close() 将 _transport 置 None 且永不重建——client 对象一旦连接失败
+           即永久报废，对同一对象重试 confirmConnection 恒抛
+           'NoneType' object has no attribute 'send_message'。必须在重试时
+           【重建 client 对象】（同地址同超时）。
+        2. 旧实现 confirmed 逐 client 覆盖，最终只返回最后一个 client 的状态
+           ——部分场景没连上也会 assert 通过，崩溃推迟到 setPoses/getSensorInfo
+           线程里才爆（'NoneType' object is not subscriptable）。现改为任一
+           client 耗尽重试即返回 False，_changeEnv 的 while 循环会整轮重开
+           场景（server 端 reopen 前先 KillPorts 旧场景，无进程泄漏）。
+        重试预算 120×5s=10min：Carla 大地图（Town01/04/...）冷启动需数分钟，
+        远超 run_call 里固定的 3×N+35s 等待；记忆基准的小地图通常首次即连上，
+        走不到重建分支，行为不变。"""
+        all_confirmed = True
         for index_1, _ in enumerate(self.airsim_clients):
             for index_2, _ in enumerate(self.airsim_clients[index_1]):
-                if self.airsim_clients[index_1][index_2] is not None:
-                    confirmed = False
-                    count = 0
-                    while not confirmed and count < 30:
+                if self.airsim_clients[index_1][index_2] is None:
+                    continue
+                confirmed = False
+                ip, port = None, None
+                for count in range(max_retries):
+                    client = self.airsim_clients[index_1][index_2]
+                    try:
+                        client.confirmConnection()
+                        confirmed = True
+                        break
+                    except Exception as e:
+                        addr = client.client.address
+                        ip = _to_str(addr._host)
+                        port = int(addr._port)
+                        timeout_value = getattr(client.client, '_timeout', 300)
+                        logger.info(
+                            f"等待场景就绪并重建连接 {ip}:{port} "
+                            f"({count + 1}/{max_retries}): {e}"
+                        )
                         try:
-                            self.airsim_clients[index_1][index_2].confirmConnection()
-                            confirmed = True
-                        except Exception as e:
-                            time.sleep(1)
-                            print('failed', e)
-                            count += 1
+                            client.close()
+                        except Exception:
                             pass
-        
-        return confirmed
+                        self.airsim_clients[index_1][index_2] = airsim.MultirotorClient(
+                            ip=ip, port=port, timeout_value=timeout_value
+                        )
+                        time.sleep(interval)
+                if not confirmed:
+                    all_confirmed = False
+                    logger.error(
+                        f"场景连接失败（已重试 {max_retries}×{interval}s）: {ip}:{port}"
+                    )
+        return all_confirmed
 
     def _closeSocketConnection(self) -> None:
         socket_clients = self.socket_clients

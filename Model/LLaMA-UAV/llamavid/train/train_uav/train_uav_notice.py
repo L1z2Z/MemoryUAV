@@ -134,6 +134,24 @@ class ModelArguments:
     mp_loss_boost: float = field(
         default=1.0
     )  # mp 决策帧 waypoint loss 加权（1=不加权；记忆需求集中在决策帧，10 放大任务信号）
+    waypoint_head_v2: bool = field(
+        default=False
+    )  # prog4 waypoint 头 v2：head_norm(LN) 前置 + ReLU→GELU 防死头（False=旧行为，老 ckpt 数值逐位不变）
+    revive_waypoint_head: bool = field(
+        default=False
+    )  # prog4 死头复活：加载后重置 waypoints_fc/waypoints_output/head_norm（v5 底座头已被打死，freeze-trunk 无法自愈）
+    tail_waypoint_weight: float = field(
+        default=1.0
+    )  # 合成尾巴帧 waypoint loss 降权（1=旧行为；counting 尾巴 ~27% 行 GT scale=0 是"躺平到 0"捷径）
+    use_count_head: bool = field(
+        default=False
+    )  # v5 count 头 + stop_gate 执行闭环（False=旧行为不建头不接线；counting"停不下来"的根治）
+    count_loss_weight: float = field(
+        default=1.0
+    )  # v5 count L1 权重（已见地标数回归——逐帧稠密监督，给记忆通路的强任务压力）
+    stop_gate_bce_weight: float = field(
+        default=0.0
+    )  # v6 门 BCE 权重（target=count<n 逐帧稠密、GT 标签、非饱和；prog5 乘积通路因 σ(4) 饱和门从未被训练）
     memory_gate_init: float = field(
         default=0.0
     )  # 融合门暖初始化（0=恒等起步的旧行为；0.05 打破零梯度自举）
@@ -990,6 +1008,20 @@ class LazySupervisedDataset(Dataset):
             if traj_row - 1 in mp_rows:
                 gate_target = max(gate_target, 0.2)
 
+        # v5 count 头监督（counting 数据独有，免标注）：counting_meta.json 的
+        # mp_traj_indices_used = n 个在 GT 路线上的同类地标 trajectory 行号（0-based，
+        # 与 units 的 traj_idx 同系）；n = 目标计数（"数到第 n 个停"）。
+        # count = 已飞过（含当前帧所在位置）的地标数——末真帧 = n（数满），
+        # 尾巴帧重复末帧 → 同样 = n，与 done=1 语义自洽。
+        count_label, count_target = None, None
+        cmeta_path = os.path.join(traj_dir, "counting_meta.json")
+        if os.path.exists(cmeta_path):
+            cmeta = self._cached_load(cmeta_path, lambda p: json.load(open(p)))
+            _used = cmeta.get("mp_traj_indices_used") or []
+            if _used:
+                count_label = float(sum(1 for u in _used if u <= frame_num - 1))
+                count_target = float(cmeta.get("n", len(_used)))
+
         # 注：实测完整指令 p99 prompt ≈ 700 tokens < model_max_length 2048，
         # 无截断，且含动作/转向语义（units 的 environment 串只有地标描述），
         # 故保留完整指令进 prompt。units 仅用于检索/辅助监督。
@@ -1216,6 +1248,10 @@ class LazySupervisedDataset(Dataset):
                 data_dict["gate_target"] = torch.tensor(gate_target).view(-1)  # 软门控目标
                 data_dict["unit_id"] = unit_id  # int 或 None（非 mp 帧）
                 data_dict["units_text"] = units_text  # List[str]（unit['environment']）
+            # v5 count 头监督（counting 数据独有；use_count_head=False 时 forward 忽略）
+            if count_label is not None:
+                data_dict["count_label"] = torch.tensor(count_label).view(-1)
+                data_dict["count_target"] = torch.tensor(count_target).view(-1)
             # v3 goal-vector 真值（有无 units 均附带；use_goal_head=False 时 forward 忽略）
             data_dict["goal_dir"] = torch.tensor(goal_dir, dtype=torch.float32).view(-1)
             data_dict["goal_scale"] = torch.tensor(
@@ -1429,6 +1465,25 @@ class DataCollatorForSupervisedDataset(object):
                 [instance.get("units_text") for instance in instances]
             )
 
+        # v5 count 头监督/目标（counting 数据独有；逐行判断 + .get 兜底，同 goal 逻辑）
+        if any(instance.get("count_label") is not None for instance in instances):
+            batch["count_labels"] = torch.tensor(
+                [
+                    float(instance["count_label"])
+                    if instance.get("count_label") is not None
+                    else 0.0
+                    for instance in instances
+                ]
+            )
+            batch["count_targets"] = torch.tensor(
+                [
+                    float(instance["count_target"])
+                    if instance.get("count_target") is not None
+                    else 0.0
+                    for instance in instances
+                ]
+            )
+
         return batch
 
     def _tokenize_units(self, units_texts):
@@ -1605,12 +1660,17 @@ def train():
         gate_loss_weight=model_args.gate_loss_weight,
         align_loss_weight=model_args.align_loss_weight,
         mp_loss_boost=model_args.mp_loss_boost,
+        waypoint_head_v2=model_args.waypoint_head_v2,
+        tail_waypoint_weight=model_args.tail_waypoint_weight,
         memory_gate_init=model_args.memory_gate_init,
         use_progress_head=model_args.use_progress_head,
         progress_loss_weight=model_args.progress_loss_weight,
         done_loss_weight=model_args.done_loss_weight,
         use_goal_head=model_args.use_goal_head,
         goal_loss_weight=model_args.goal_loss_weight,
+        use_count_head=model_args.use_count_head,
+        count_loss_weight=model_args.count_loss_weight,
+        stop_gate_bce_weight=model_args.stop_gate_bce_weight,
         gt_bank_ratio_floor=model_args.gt_bank_ratio_floor,
         config=config,
         cache_dir=training_args.cache_dir,
@@ -1644,6 +1704,35 @@ def train():
                 f"|w|={model.wp_mem_proj.weight.abs().mean().item():.4f} -> 0"
             )
             torch.nn.init.zeros_(model.wp_mem_proj.weight)
+
+    # v5 stop_gate_mlp 恒等初始化兜底（同上 _fast_init 覆盖问题）：末层零权重 +
+    # bias=4 → 输出恒 σ(4)≈0.982（恒等起步，不伤底座已学飞行）。缺键（prog4 等
+    # 老底座）→ 加载后显式重置；含键（prog5+ 训练产物续训）→ 保留训练值。
+    if getattr(model, "use_count_head", False):
+        _idx = os.path.join(model_args.model_name_or_path, "pytorch_model.bin.index.json")
+        _has_gate_key = os.path.exists(_idx) and any(
+            "stop_gate_mlp" in k for k in json.load(open(_idx))["weight_map"]
+        )
+        if not _has_gate_key:
+            torch.nn.init.zeros_(model.stop_gate_mlp[-1].weight)
+            torch.nn.init.constant_(model.stop_gate_mlp[-1].bias, 4.0)
+            rank0_print("[stop-gate-init] checkpoint 缺键，重置恒等初始化 gate≈0.982")
+
+    # prog4 死头复活：诊断（2026-10-11，counting/prospective eval 全悬停）确认
+    # B2_blind 训练中段把 waypoints_fc 首层 ReLU 打死（head_alive 0.167→0.002），
+    # v5 及全部 freeze-trunk 记忆模型原样继承死头（scale 恒 ≈0.1 常数）。死头的
+    # 梯度不足以把整层 ReLU 从硬零区拉回（prog2/prog3 各 800+ 步 wp_loss 平台
+    # 2.2~3.8 实证），必须重置。复活头与 _init_weights 同分布，配合 v2（LN+GELU
+    # 防复发）与 lr_multi 头部 ×10 使用。
+    if model_args.revive_waypoint_head:
+        model.reinit_waypoint_head()
+        rank0_print(
+            f"[wp-head-revive] waypoints_fc/waypoints_output/head_norm 已重置: "
+            f"v2={model.waypoint_head_v2} "
+            f"act={type(model.waypoints_fc[1]).__name__} "
+            f"head_norm=({model.head_norm.weight.mean().item():.3f},"
+            f"{model.head_norm.bias.mean().item():.3f})"
+        )
 
     # 离线 units 嵌入缓存：命中则训练步内无需跑 7B 前向（省时 + 显存友好）
     if model_args.unit_embed_cache_path and os.path.exists(model_args.unit_embed_cache_path):
@@ -1850,6 +1939,8 @@ def train():
             p.requires_grad = True
         for p in model.waypoints_output.parameters():
             p.requires_grad = True
+        for p in model.head_norm.parameters():
+            p.requires_grad = True
         for p in model.history_preprocessor.parameters():
             p.requires_grad = True
 
@@ -1861,6 +1952,12 @@ def train():
     # 零初始化投影——属于记忆通路，随 tune_memory_module 解冻）
     if model_args.use_goal_head:
         for p in model.goal_head.parameters():
+            p.requires_grad = True
+    # v5 新增可训练组件：count_head（地标计数读出）+ stop_gate_mlp（停止执行门）
+    if model_args.use_count_head:
+        for p in model.count_head.parameters():
+            p.requires_grad = True
+        for p in model.stop_gate_mlp.parameters():
             p.requires_grad = True
     if model_args.tune_memory_module and hasattr(model, "wp_mem_proj"):
         for p in model.wp_mem_proj.parameters():

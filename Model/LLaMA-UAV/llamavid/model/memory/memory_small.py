@@ -226,6 +226,35 @@ class MemorySmall(nn.Module):
         bias = self.w_scale * logw if bias is None else bias + self.w_scale * logw
         return bias
 
+    def bank_count_feats(
+        self, slot_ids: List[int], device=None, dtype=torch.float32
+    ) -> torch.Tensor:
+        """v7 结构化计数特征 [B, 1]：自库逐帧软门控分数求和 cnt_sum = Σ_t w_t。
+
+        计数是基数函数——对帧排列不变、对"库里有多少个地标帧"敏感；而检索/
+        融合都是加权平均，平均必然摧毁基数信息（prog6 定罪：count 头在 concat
+        [fused, retrieved] 上 620 步 count_loss 恒 2.8 先验解，融合通路还被
+        waypoint 侧当噪声压死 gate→负）。逐帧地标检测器（scorer，is_mp 软标签
+        BCE 稠密监督）的求和是计数的正确结构先验：地标帧 w→1、其余 w→0 时
+        Σw 恰为已见地标数。bank_scores 为存库时 detach 值——count L1 经本特征
+        只校准读出头标度，不与 BCE 抢 scorer（两路稠密监督各管一头，杜绝
+        prog6 式对拉）；scorer 若退化成常数则 Σw≈T 退化为局部里程表（w_mean/
+        探针可诊断）。GT-bank teacher forcing 只换检索库不动自库，本求和恒为
+        自库口径；合成尾巴帧不入库（store_mask），尾巴段 Σw 冻结与 count_label
+        恒 = n 一致。首帧（已入库后调用）不会为 None，防御性兜 0。
+        """
+        feats = []
+        for slot in slot_ids:
+            scores = getattr(self, "bank_scores", None)
+            scores = scores[slot] if scores is not None else None
+            if scores is None:
+                feats.append(torch.zeros(1, device=device, dtype=dtype))
+            else:
+                feats.append(
+                    scores.sum().to(device=scores.device, dtype=torch.float32).reshape(1).to(device)
+                )
+        return torch.stack(feats, dim=0)  # [B, 1] fp32
+
     def integrate_memory(
         self, working_memory: torch.Tensor, w: Optional[torch.Tensor] = None
     ) -> torch.Tensor:

@@ -9,7 +9,7 @@ CUDA_VISIBLE_DEVICES=6 python -u $root_dir/src/vlnce_src/eval.py \
     --run_type eval \
     --name TravelLLM \
     --gpu_id 6 \
-    --simulator_tool_port 30088 \
+    --simulator_tool_port 30022 \
     --DDP_MASTER_PORT 80088 \
     --batchSize 2 \
     --no_help True \
