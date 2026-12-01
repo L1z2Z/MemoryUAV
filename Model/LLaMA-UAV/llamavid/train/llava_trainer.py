@@ -1043,6 +1043,15 @@ class LLaVATrainer(Trainer):
                     },
                 ]
 
+            # DS zero2 会原位剔除空 param group，但 LambdaLR.base_lrs 在其创建时
+            # 已按含空组的列表固化——此后每次 scheduler.step() 按 zip(param_groups,
+            # base_lrs) 逐位写 lr，索引前移 = 被剔组数（实测：空 base 组×2 被剔后
+            # progress←base 5e-5、memory←progress 5e-4、goal←memory 1e-4 全错位）。
+            # 在这里就剔除空组，scheduler 从创建起只见存活组，错位无从发生。
+            optimizer_grouped_parameters = [
+                g for g in optimizer_grouped_parameters if len(g["params"]) > 0
+            ]
+
             optimizer_cls, optimizer_kwargs = Trainer.get_optimizer_cls_and_kwargs(self.args)
 
             if self.sharded_ddp == ShardedDDPOption.SIMPLE:
@@ -1053,6 +1062,49 @@ class LLaVATrainer(Trainer):
                 )
             else:
                 self.optimizer = optimizer_cls(optimizer_grouped_parameters, **optimizer_kwargs)
+                if os.environ.get("LRMULTI_DEBUG"):  # 调试用：打印真实 param groups（不留 env 不生效）
+                    _names = {id(p): n for n, p in opt_model.named_parameters()}
+                    print(f"[lr_multi-debug] lr_multi={self.args.lr_multi!r} "
+                          f"optimizer={type(self.optimizer).__name__}", flush=True)
+                    for _gi, _g in enumerate(self.optimizer.param_groups):
+                        _pn = [_names.get(id(p), "?") for p in _g.get("params", [])]
+                        print(f"  group{_gi}: lr={_g.get('lr', 'DEFAULT')} wd={_g.get('weight_decay')} "
+                              f"n={len(_pn)} first={_pn[:3]}", flush=True)
+                    # 过程探针：forward 前后各采样 gate/wp_mem_proj[0,0]，定位变化发生段
+                    _pmap = dict(opt_model.named_parameters())
+                    _gate_p = _pmap.get("memory_module.gate")
+                    _wp_p = _pmap.get("wp_mem_proj.weight")
+                    _dbg = {"prev": None, "n": 0}
+                    def _snap():
+                        return ((_gate_p.item() if _gate_p is not None else None),
+                                (_wp_p[0, 0].item() if _wp_p is not None else None))
+                    def _live_lrs():
+                        try:  # 运行时实况：inner optimizer 各组 lr（DS zero 优化器转发 param_groups）
+                            _og = getattr(self, "optimizer", None)
+                            _pgs = getattr(_og, "param_groups", None)
+                            if _pgs:
+                                return [f"{g.get('lr'):.3e}(i={g.get('initial_lr', '?')})" for g in _pgs]
+                            return "no param_groups"
+                        except Exception as _e:
+                            return f"err:{_e}"
+                    def _pre(module, inputs):
+                        cur = _snap()
+                        if _dbg["prev"] is not None and cur != _dbg["prev"]:
+                            print(f"[lr_multi-debug] CHANGE between phases @fwd#{_dbg['n']}: "
+                                  f"gate {_dbg['prev'][0]}->{cur[0]} wp00 {_dbg['prev'][1]}->{cur[1]} "
+                                  f"live_lrs={_live_lrs()}", flush=True)
+                        if _dbg["n"] == 1:  # 一次实况：首个 optimizer step 后各组 lr（含 initial_lr）
+                            print(f"[lr_multi-debug] live lrs after step1: {_live_lrs()}", flush=True)
+                        _dbg["prev"] = cur
+                        _dbg["n"] = _dbg["n"] + 1
+                    def _post(module, inputs, output):
+                        cur = _snap()
+                        if cur != _dbg["prev"]:
+                            print(f"[lr_multi-debug] CHANGE during forward @fwd#{_dbg['n']}: "
+                                  f"gate {_dbg['prev'][0]}->{cur[0]} wp00 {_dbg['prev'][1]}->{cur[1]}", flush=True)
+                        _dbg["prev"] = cur
+                    opt_model.register_forward_pre_hook(_pre)
+                    opt_model.register_forward_hook(_post)
                 if optimizer_cls.__name__ == "Adam8bit":
                     import bitsandbytes
 

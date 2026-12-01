@@ -1,23 +1,30 @@
 #!/bin/bash
-# key_frame + hidden_states 记忆模型（原始 TravelUAV 数据重训）的 eval。
-# L3 级 assist（仅避障，动作层干预）；no_help。
-# 对照 baseline 论文数字：L3 SR full/easy/hard = 6.31 / 9.55 / 2.36。
+# key_frame + hidden_states 记忆模型（kf_orig，原始 TravelUAV 数据重训）的 eval。
+# 2026-10-21 口径修正：论文 L3 = always_help False + use_gt False（judge_helps
+# 门控 + 规则提示），非 no_help（no_help 是自造更难口径，其下一切模型 ≈0；
+# 旧结果保留在 kf_hidden_states_avoid/）。本 run 同时是 B1 前提的对照实验：
+# kf_orig（wp_mem_proj 可训）在正确口径下 ≥ lora32 本体（≈2.83）⇒ 注入无害，
+# B2 全冻兜底可永久关闭；< 2.83 ⇒ 注入有害实锤，B1 冻 wp 决策获直接证据。
+# 对照：lora32 本体同口径 scripts/eval_orig_base_lora32_L3.sh（≈2.83，论文 6.31）。
+# 判停口径：Dino 判停开 + stationary 关（baseline 时代行为）。
 
 root_dir=/home/hhl/TravelUAV/TravelUAV
 model_dir=$root_dir/Model/LLaMA-UAV
 
-CUDA_VISIBLE_DEVICES=5 python -u $root_dir/src/vlnce_src/eval.py \
+CUDA_VISIBLE_DEVICES=0 python -u $root_dir/src/vlnce_src/eval.py \
     --run_type eval \
     --name TravelLLM \
     --gpu_id 7 \
     --simulator_tool_port 30022 \
     --DDP_MASTER_PORT 80088 \
     --batchSize 2 \
-    --no_help True \
-    --avoidance_help True \
+    --always_help False \
+    --use_gt False \
+    --dino_stop True \
+    --stationary_window 99999 \
     --maxWaypoints 200 \
     --dataset_path /data6/shared/TravelUAV \
-    --eval_save_path /data2/shared/xrf/TravelUAV/eval_results/original/kf_hidden_states_avoid \
+    --eval_save_path /data2/shared/xrf/TravelUAV/eval_results/original/kf_hidden_states_paperL3 \
     --model_path /data4/shared/xrf/TravelUAV/workdirs/key_frame_hidden_states--TravelUAV--memory_module \
     --vision_tower $model_dir/model_zoo/LAVIS/eva_vit_g.pth \
     --image_processor $model_dir/llamavid/processor/clip-patch14-224 \

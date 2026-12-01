@@ -36,3 +36,5 @@ eval_results*
 .vscode
 __pycache__/
 *.pyc
+# Claude 历史备份里的 jsonl 需要入库（上面的 *.jsonl 全局忽略是针对日志的）
+!claude_history/**/*.jsonl

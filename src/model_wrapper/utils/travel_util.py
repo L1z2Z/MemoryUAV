@@ -38,7 +38,9 @@ def load_model(args):
     # 非确定性分流，曾把 head 模块挤到 CPU → 运行时 device mismatch）。
     # 改为 CPU 全量加载，最后统一 .to(cuda)，行为确定。
     tokenizer, model, image_processor, _ = load_pretrained_model(
-        model_path, args.model_base, model_name, args.batch_size, device_map=None
+        model_path, args.model_base, model_name, args.batch_size, device_map=None,
+        vision_tower=getattr(args, "vision_tower", None),
+        image_processor=getattr(args, "image_processor", None),
     )
 
     smarter_tokenizer_and_embedding_resize(

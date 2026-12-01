@@ -24,7 +24,7 @@ from llamavid.constants import DEFAULT_IMAGE_PATCH_TOKEN, DEFAULT_IM_START_TOKEN
 from peft import PeftModel
 
 
-def load_pretrained_model(model_path, model_base, model_name, batch_size, load_8bit=False, load_4bit=False, device_map="auto", device="cuda"):
+def load_pretrained_model(model_path, model_base, model_name, batch_size, load_8bit=False, load_4bit=False, device_map="auto", device="cuda", vision_tower=None, image_processor=None):
     kwargs = {"device_map": device_map, "batch_size": batch_size}
 
     if load_8bit:
@@ -50,6 +50,15 @@ def load_pretrained_model(model_path, model_base, model_name, batch_size, load_8
             print('Loading LLaVA from base model...')
             tokenizer = AutoTokenizer.from_pretrained(model_base, use_fast=False)
             cfg_pretrained = AutoConfig.from_pretrained(model_path)
+            # peft 目录 config 的 mm_vision_tower / image_processor 是训练时的相对
+            # 路径（相对 Model/LLaMA-UAV），eval 从 repo root 启动 os.path.exists
+            # 必失败（"Not find vision tower: ./model_zoo/..."）。显式传入的绝对
+            # 路径（eval 脚本的 --vision_tower / --image_processor）优先覆盖。
+            if vision_tower:
+                cfg_pretrained.mm_vision_tower = vision_tower
+                cfg_pretrained.vision_tower = vision_tower
+            if image_processor:
+                cfg_pretrained.image_processor = image_processor
             model = LlavaLlamaAttForCausalLM.from_pretrained(model_base, low_cpu_mem_usage=True, config=cfg_pretrained, **kwargs)
             model.to(torch.bfloat16)
             mm_projector_weights = torch.load(os.path.join(model_path, 'mm_projector.bin'), map_location='cpu')

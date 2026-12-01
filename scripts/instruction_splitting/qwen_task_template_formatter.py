@@ -3,7 +3,7 @@
 """
 usage:
 给定输入 JSON + 模板 JSON
-   export DASHSCOPE_API_KEY=[REMOVED_DASHSCOPE_KEY] \
+   export DASHSCOPE_API_KEY=<YOUR_DASHSCOPE_API_KEY> \
    python scripts/qwen_task_template_formatter.py \
      --input /path/to/input.json \
      --template /path/to/template.json \

@@ -154,7 +154,16 @@ class ModelArguments:
     )  # v6 门 BCE 权重（target=count<n 逐帧稠密、GT 标签、非饱和；prog5 乘积通路因 σ(4) 饱和门从未被训练）
     memory_gate_init: float = field(
         default=0.0
-    )  # 融合门暖初始化（0=恒等起步的旧行为；0.05 打破零梯度自举）
+    )  # 融合门暖初始化（0=恒等起步的旧行为；0.05 打破零梯度自举；
+    # -1=保持 ckpt 加载值不重置——续训场景用，如 kf v2 从 kf_orig 续训保留 gate 0.097）
+    freeze_injection_parts: str = field(
+        default=""
+    )  # 选择性硬冻结记忆注入通路（逗号分隔："gate"/"wp_mem_proj"，空=都不冻）。
+    # B1(noInject) = "wp_mem_proj"——与 prog7 唯一人为差异（wp 直连唯一老师是冻结头下
+    # 的 waypoint L1 → kf_orig 实测爆到 1.29 = L3 崩溃主凶）；gate 照 prog7 训练
+    # （0.05·×10，双老师 waypoint+progress）。B2 全冻兜底 = "gate,wp_mem_proj"。
+    # requires_grad=False 把参数排除出 optimizer 组选择与 DS 分区，对任何分组/lr
+    # 机制免疫（lr_multi 0.0 组冻结在真实 DS zero2 流程实测失效），梯度仍可流经。
     gt_bank_ratio_floor: float = field(
         default=0.0
     )  # GT bank 退火地板（0=纯自库旧行为；0.3 = 训练全程保留三成 GT 库检索）
@@ -1682,11 +1691,18 @@ def train():
     # from_pretrained 时覆盖构造期 gate_init，训练侧加载后显式重置。
     # eval 侧读训练后 checkpoint（gate 随训练落盘），不走此分支。
     if model_args.tune_memory_module and model_args.memory_mode == "key_frame":
-        rank0_print(
-            f"[gate-init] 重置 memory_module.gate: "
-            f"{model.memory_module.gate.item():.4f} -> {model_args.memory_gate_init}"
-        )
-        model.memory_module.gate.data.fill_(float(model_args.memory_gate_init))
+        if float(model_args.memory_gate_init) == -1.0:
+            # 续训哨兵：保持 ckpt 加载的 gate 训练值（kf v2 从 kf_orig 续训用）
+            rank0_print(
+                f"[gate-init] memory_gate_init=-1，保持 ckpt 加载值: "
+                f"gate={model.memory_module.gate.item():.4f}"
+            )
+        else:
+            rank0_print(
+                f"[gate-init] 重置 memory_module.gate: "
+                f"{model.memory_module.gate.item():.4f} -> {model_args.memory_gate_init}"
+            )
+            model.memory_module.gate.data.fill_(float(model_args.memory_gate_init))
 
     # wp_mem_proj 零初始化兜底：from_pretrained 的 _fast_init 会对 checkpoint 缺失的
     # 子模块重跑 _init_weights（normal(0,0.02)），__init__ 里 post_init 后的置零会被
@@ -1962,6 +1978,24 @@ def train():
     if model_args.tune_memory_module and hasattr(model, "wp_mem_proj"):
         for p in model.wp_mem_proj.parameters():
             p.requires_grad = True
+
+    # noInject 配方：解冻块之后按 parts 硬冻结注入通路（B1 只冻 wp_mem_proj，
+    # 与 prog7 唯一人为差异 = 定罪主凶直连；B2 全冻兜底见 ModelArguments 注记）
+    _fz_parts = {s.strip() for s in model_args.freeze_injection_parts.split(",") if s.strip()}
+    if _fz_parts - {"gate", "wp_mem_proj"}:
+        raise ValueError(f"freeze_injection_parts 非法取值: {model_args.freeze_injection_parts!r}")
+    if _fz_parts:
+        _fz_msgs = []
+        if "gate" in _fz_parts:
+            model.memory_module.gate.requires_grad_(False)
+            _fz_msgs.append(f"memory_module.gate={model.memory_module.gate.item():.6f}")
+        if "wp_mem_proj" in _fz_parts:
+            model.wp_mem_proj.weight.requires_grad_(False)
+            if model.wp_mem_proj.bias is not None:
+                model.wp_mem_proj.bias.requires_grad_(False)
+            _fz_msgs.append(
+                f"wp_mem_proj|w|={model.wp_mem_proj.weight.detach().float().norm().item():.6f}")
+        print(f"[freeze-injection] parts={sorted(_fz_parts)} 永不更新: " + "; ".join(_fz_msgs))
 
     for name, param in model.named_parameters():
         if "lora" in name:

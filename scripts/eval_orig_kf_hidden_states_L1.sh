@@ -4,6 +4,9 @@
 # L1 数字（SR full/easy/hard = 17.45 / 20.26 / 14.02）及旧 every_frame 记忆模型
 # L1 run（22.57，记忆分支开启时）同一配置。注意不要用 --no_help 当 L1。
 # history_window (50) / blind_position (False) 用 eval 默认，与训练一致。
+# 判停口径（2026-10-16 对齐 baseline 时代）：原始数据集 = Dino 判停（--dino_stop
+# True）+ stationary-stop 关停（--stationary_window 99999；它是记忆 benchmark 时代
+# 新增的全任务终止，baseline 数字产生时不存在）。
 
 root_dir=/home/hhl/TravelUAV/TravelUAV
 model_dir=$root_dir/Model/LLaMA-UAV
@@ -17,6 +20,8 @@ CUDA_VISIBLE_DEVICES=6 python -u $root_dir/src/vlnce_src/eval.py \
     --batchSize 2 \
     --always_help True \
     --use_gt True \
+    --dino_stop True \
+    --stationary_window 99999 \
     --maxWaypoints 200 \
     --dataset_path /data6/shared/TravelUAV \
     --eval_save_path /data2/shared/xrf/TravelUAV/eval_results/original/kf_hidden_states_L1 \
